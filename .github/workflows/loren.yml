@@ -82,6 +82,22 @@ jobs:
               $vars['LARP_DATA_DIR'] -ne 'isolated' -or $vars['LARP_UI_HALF'] -ne '1' -or
               $vars['LARP_SERIES_S_30'] -ne '1' -or $vars.ContainsKey('LARP_FRAME_GENERATOR') -or
               $vars.ContainsKey('LARP_TIER_A_TUNE')) { throw 'Series S profile mismatch' }
+          # Exercise the direct entry point with an empty fixture, never a title.
+          $dir = Join-Path $env:RUNNER_TEMP 'Loren direct test'
+          New-Item -ItemType Directory -Path "$dir/bin/dlss" | Out-Null
+          Copy-Item launcher/Play-Series-S-30.cmd,dist/AmerLoren.exe $dir
+          New-Item -ItemType File -Path "$dir/bin/larp-loren.exe","$dir/bin/dlss/nvngx_dlss.dll","$dir/game_scarlett_master.exe" | Out-Null
+          Set-Content -Encoding ASCII "$dir/game-dir.txt" $dir
+          $env:LARP_FRAME_GENERATION = '2x'
+          $env:LARP_TIER_A_TUNE = '1'
+          $env:LARP_CACHE_DIR = 'other'
+          $settings = & "$dir/Play-Series-S-30.cmd" --check
+          if ($LASTEXITCODE -ne 0 -or $settings -notcontains "LARP_CACHE_DIR=$dir\cache" -or
+              ($settings -match '^LARP_(TIER_A_TUNE|FRAME_GENERATOR)=')) { throw 'Direct launch did not isolate the profile' }
+          $vars.Remove('LARP_DATA_DIR') | Out-Null
+          foreach ($entry in $vars.GetEnumerator()) {
+            if ($settings -notcontains "$($entry.Key)=$($entry.Value)") { throw "Direct launch mismatch for $($entry.Key)" }
+          }
       - name: Use the repository Rust toolchain
         run: rustc -Vv
       - name: Build runtime
@@ -112,7 +128,7 @@ jobs:
           }
           New-Item -ItemType Directory -Path dist/bin | Out-Null
           Copy-Item "$root/bin/larp-loren.exe" dist/bin/
-          Copy-Item CREDITS.md,LICENSE,LOREN.md dist/
+          Copy-Item CREDITS.md,LICENSE,LOREN.md,launcher/Play-Series-S-30.cmd dist/
           Get-FileHash dist/AmerLoren.exe,dist/bin/larp-loren.exe | Format-List
       # This is an overlay for a separate v5.2.5 runtime directory. Keep
       # its original replacement shaders and third-party DLLs byte-for-byte.

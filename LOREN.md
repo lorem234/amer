@@ -16,6 +16,8 @@ For optional No-RT or Legacy mode, name the separate copy of the stock legacy ex
 
 With an NVIDIA RTX GPU, the Standard runtime, ray tracing and DLSS installed, choose **Series S 30 FPS** on the Play tab once setup is ready. The normal **Play** button still launches your saved configuration. Both buttons use the same Loren saves and caches.
 
+For a direct launch, double-click **Play-Series-S-30.cmd** next to **AmerLoren.exe**. This uses fullscreen and Xbox prompts and skips the intro. Leave its console window open while playing. It writes a separate `logs\series-s-*.log`. Run `Play-Series-S-30.cmd --check` to print the settings without starting the game. A correct launch shows `LARP_SERIES_S_30=1`, `LARP_RESOLUTION=1920x1080` and `LARP_FRAME_GENERATION=off`. Selecting Series S as the console under normal Play alone does not activate these overrides.
+
 * The preset requests a 30 FPS cap with frame generation and Reflex off. DLSS Performance (0.50 scale, preset M) reconstructs a 1920×1080 output. The internal resolution is lower than the console's usual render scale.
 * The title supplies its Series S lighting, shadows, mip bias and draw distances. The preset skips custom engine quality overrides, including the flicker and road adjustments below, for this launch. Regular Play retains them.
 * The HUD uses 1080p targets on eligible low-memory GPUs. Texture streaming uses the automatic budget with full texture detail. Recording threads reuse texture lookups and can send ready work to the GPU during large submissions. Frame waits adjust their final busy wait to the scheduler's wake-up delay.
@@ -29,7 +31,7 @@ These two adjustments work with the existing launcher. Each can be changed indep
 | Symptom | Launcher setting | Trade-off |
 | --- | --- | --- |
 | Tree or building shadows flash on and off | Settings → Graphics → Global Illumination → **high** | [Some players report less flicker](https://github.com/larpcity/larp/issues/4216). Higher lighting quality can reduce FPS. |
-| Fine road patterns sparkle in motion at low render scales | Settings → Engine INI → Texture Mip Bias → **0.5** | A slightly coarser texture level can reduce shimmer but soften distant detail. |
+| Fine road patterns sparkle in motion at low render scales | Settings → Engine INI → Texture Mip Bias → **-1** if the game reports **-1.5** | This replaces the original bias. A half-level change can reduce shimmer. Return to **default** for sharper foliage. |
 
 To undo either adjustment, set that control back to its previous value (`default` on a fresh installation). If entire road sections go blurry or disappear, check `logs\play.log` for repeated `streamed memory` refusals. This can indicate pressure on the texture streaming budget. Leave the shader cache intact.
 
