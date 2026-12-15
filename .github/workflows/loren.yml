@@ -27,7 +27,8 @@ jobs:
       - name: Test weather hooks
         run: cargo test --locked -p larp-game --lib weather_hook_table_is_consistent
       - name: Test render barriers and pipeline cache identity
-        run: cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests::
+        run: |
+          cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests::
       - name: Build runtime
         run: cargo build --locked --release --bin larp
       - name: Smoke test isolated paths outside the checkout
