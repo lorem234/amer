@@ -35,9 +35,9 @@ jobs:
           key: windows-2025-test-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', '**/Cargo.toml') }}
       - name: Test weather hooks and Series S visual defaults
         run: cargo test --locked -p larp-game --lib -- weather_hook_table_is_consistent series_s_30_keeps_personal_settings
-      - name: Test pacing, render barriers, texture lookup and pipeline caching
+      - name: Test command list scheduling, pacing, render barriers and caches
         run: |
-          cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests:: frame::tests:: texture_at_cache_tests:: sendprep::tests::
+          cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests:: frame::tests:: texture_at_cache_tests:: sendprep::tests:: thin::adapt::tests:: thin::priority_tests::
 
   windows:
     runs-on: windows-2025
@@ -79,6 +79,7 @@ jobs:
           $method.Invoke($null, [object[]]@(,$vars))
           if ($vars['LARP_RESOLUTION'] -ne '1920x1080' -or $vars['LARP_UPSCALER'] -ne 'dlss' -or
               $vars['LARP_FRAME_RATE'] -ne '30' -or $vars['LARP_FRAME_GENERATION'] -ne 'off' -or
+              $vars['LARP_DEFER_LISTS'] -ne 'auto' -or $vars['LARP_THIN_EARLY_PRIORITY'] -ne '1' -or
               $vars['LARP_DATA_DIR'] -ne 'isolated' -or $vars['LARP_UI_HALF'] -ne '1' -or
               $vars['LARP_SERIES_S_30'] -ne '1' -or $vars.ContainsKey('LARP_FRAME_GENERATOR') -or
               $vars.ContainsKey('LARP_TIER_A_TUNE')) { throw 'Series S profile mismatch' }
@@ -91,9 +92,12 @@ jobs:
           $env:LARP_FRAME_GENERATION = '2x'
           $env:LARP_TIER_A_TUNE = '1'
           $env:LARP_CACHE_DIR = 'other'
+          $env:LARP_THIN_THREADS = '20'
+          $env:LARP_CORES = 'title'
           $settings = & "$dir/Play-Series-S-30.cmd" --check
           if ($LASTEXITCODE -ne 0 -or $settings -notcontains "LARP_CACHE_DIR=$dir\cache" -or
-              ($settings -match '^LARP_(TIER_A_TUNE|FRAME_GENERATOR)=')) { throw 'Direct launch did not isolate the profile' }
+              ($settings -match '^LARP_(TIER_A_TUNE|FRAME_GENERATOR)=') -or
+              ($settings -match '^LARP_(THIN_THREADS=20|CORES=title)$')) { throw 'Direct launch did not isolate the profile' }
           $vars.Remove('LARP_DATA_DIR') | Out-Null
           foreach ($entry in $vars.GetEnumerator()) {
             if ($settings -notcontains "$($entry.Key)=$($entry.Value)") { throw "Direct launch mismatch for $($entry.Key)" }

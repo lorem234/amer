@@ -33,6 +33,14 @@ set LARP_SHARPENING=0
 set LARP_UI_HALF=1
 set LARP_TEXTURE_AT_CACHE=1
 set LARP_SEND_AS_PREPARED=1
+rem Measure frame pacing with and without command list workers. On 12-thread
+rem Intel hosts, let Windows schedule the game across all available cores.
+set LARP_DEFER_LISTS=auto
+set LARP_THIN_EARLY_PRIORITY=1
+if "%NUMBER_OF_PROCESSORS%"=="12" if /i "%PROCESSOR_IDENTIFIER:~-12%"=="GenuineIntel" (
+    set LARP_CORES=free
+    set LARP_THIN_THREADS=4
+)
 set LARP_PRESENT_QUEUE=1
 set LARP_DISPLAY_MODE=fullscreen
 set LARP_HOST_FLOAT=1
@@ -68,8 +76,9 @@ if not errorlevel 1 (
     goto :error
 )
 if not exist logs mkdir logs
-set "log=logs\series-s-%RANDOM%-%RANDOM%.log"
+set "log=logs\series-s-cpu-%RANDOM%-%RANDOM%.log"
 echo Series S ^| 1080p DLSS ^| 30 FPS target ^| Frame generation off
+echo Adaptive CPU scheduling enabled
 echo Log: !log!
 "bin\larp-loren.exe" run "!LARP_GAME_DIR!\game_scarlett_master.exe" --console series-s --execute -- -skipToIIS >"!log!" 2>&1
 if not errorlevel 1 exit /b 0

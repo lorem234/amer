@@ -2953,6 +2953,14 @@ namespace AmerLauncher
             env["LARP_UI_HALF"] = "1";
             env["LARP_TEXTURE_AT_CACHE"] = "1";
             env["LARP_SEND_AS_PREPARED"] = "1";
+            env["LARP_DEFER_LISTS"] = "auto";
+            env["LARP_THIN_EARLY_PRIORITY"] = "1";
+            string cpu = Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER") ?? "";
+            if (Environment.ProcessorCount == 12 && cpu.EndsWith("GenuineIntel", StringComparison.OrdinalIgnoreCase))
+            {
+                env["LARP_CORES"] = "free";
+                env["LARP_THIN_THREADS"] = "4";
+            }
             env["LARP_PRESENT_QUEUE"] = "1";
             foreach (string key in new[] { "LARP_TIER_A_TUNE", "LARP_EXTREME_TUNE", "LARP_FORCE_AF",
                                            "LARP_FRAME_GENERATOR", "LARP_MFG_UNLOCKER", "LARP_FG_TURN_RESET", "LARP_RENDER_SCALE" })
