@@ -8,15 +8,31 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: never
+
 jobs:
+  tests:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Test weather hooks
+        run: cargo test --locked -p larp-game --lib weather_hook_table_is_consistent
+      - name: Test render barriers and pipeline cache identity
+        run: |
+          cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests::
+
   windows:
     runs-on: windows-2025
     timeout-minutes: 60
     env:
-      CARGO_TERM_COLOR: never
+      RUSTFLAGS: -C target-cpu=x86-64-v3
       LARP_BUILD: 5.2.5-loren
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Compile isolated launcher
@@ -24,11 +40,6 @@ jobs:
         run: ./launcher/build-gui.ps1 -OutputPath "$pwd/dist/AmerLoren.exe"
       - name: Use the repository Rust toolchain
         run: rustc -Vv
-      - name: Test weather hooks
-        run: cargo test --locked -p larp-game --lib weather_hook_table_is_consistent
-      - name: Test render barriers and pipeline cache identity
-        run: |
-          cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests::
       - name: Build runtime
         run: cargo build --locked --release --bin larp
       - name: Smoke test isolated paths outside the checkout
@@ -49,7 +60,7 @@ jobs:
           Get-FileHash dist/AmerLoren.exe,dist/bin/larp-loren.exe | Format-List
       # This is an overlay for a separate v5.2.5 runtime directory. Keep
       # its original replacement shaders and third-party DLLs byte-for-byte.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: AMER-Loren-Win64
           path: dist/

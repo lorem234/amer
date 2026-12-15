@@ -388,7 +388,9 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
         return None;
     }
-    let mut entries = Entries::new();
+    // A warm install can contain tens of thousands of records. Reserve once
+    // instead of repeatedly growing and rehashing the table during startup.
+    let mut entries = Entries::with_capacity((bytes.len() - HEADER) / RECORD);
     // `chunks_exact` leaves a torn last record out.
     for record in bytes[HEADER..].chunks_exact(RECORD) {
         let (key, name) = record.split_at(16);
