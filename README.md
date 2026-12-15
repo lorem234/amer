@@ -1,3 +1,7 @@
+> **AMER Loren** · [Installation and cache reuse](LOREN.md) · [Windows builds](https://github.com/lorem234/amer/actions/workflows/loren.yml)
+>
+> This branch uses **AmerLoren.exe** in a separate folder. Keep the original installation intact. The upstream AMER documentation follows below.
+
 <div align="center">
   <img src="assets/amer-icon.png" alt="AMER" width="76" height="76" />
   <h1>AMER</h1>

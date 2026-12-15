@@ -74,16 +74,28 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP 'AMER Loren'
           New-Item -ItemType Directory -Path "$root/bin" | Out-Null
           Copy-Item target/release/larp.exe "$root/bin/larp-loren.exe"
-          $env:LARP_CACHE_DIR = $env:LARP_DATA_DIR = "$env:RUNNER_TEMP/other"
+          $env:LARP_CACHE_DIR = $env:LARP_DATA_DIR = $env:LARP_PIPELINE_CACHE_DIR = "$env:RUNNER_TEMP/other"
           $config = & "$root/bin/larp-loren.exe" config | Out-String
           Write-Host $config
           if ($LASTEXITCODE -ne 0 -or !$config.Contains("$root\cache") -or !$config.Contains("$root\data") -or
-              !(Test-Path "$root/cache/pipelines") -or $config.Contains($env:LARP_CACHE_DIR)) {
+              !(Test-Path "$root/cache/pipelines") -or !(Test-Path "$root/local") -or
+              !(Test-Path "$root/temp") -or $config.Contains($env:LARP_CACHE_DIR)) {
             throw "Portable cache or data isolation failed"
+          }
+          # Mimic an accidental extraction over the stock installation. This
+          # must fail before creating any directories or loading title data.
+          $stock = Join-Path $env:RUNNER_TEMP 'Stock AMER'
+          New-Item -ItemType Directory -Path "$stock/bin" | Out-Null
+          Copy-Item "$root/bin/larp-loren.exe" "$stock/bin/"
+          New-Item -ItemType File -Path "$stock/bin/larp.exe" | Out-Null
+          $child = Start-Process -FilePath "$stock/bin/larp-loren.exe" -ArgumentList config -Wait -PassThru -WindowStyle Hidden -RedirectStandardError "$env:RUNNER_TEMP/refusal.txt"
+          if ($child.ExitCode -eq 0 -or !(Select-String -Quiet -SimpleMatch -Pattern 'folder separate' -Path "$env:RUNNER_TEMP/refusal.txt") -or
+              (Test-Path "$stock/cache") -or (Test-Path "$stock/data")) {
+            throw "Loren did not reject a stock AMER installation"
           }
           New-Item -ItemType Directory -Path dist/bin | Out-Null
           Copy-Item "$root/bin/larp-loren.exe" dist/bin/
-          Copy-Item CREDITS.md,LICENSE dist/
+          Copy-Item CREDITS.md,LICENSE,LOREN.md dist/
           Get-FileHash dist/AmerLoren.exe,dist/bin/larp-loren.exe | Format-List
       # This is an overlay for a separate v5.2.5 runtime directory. Keep
       # its original replacement shaders and third-party DLLs byte-for-byte.
