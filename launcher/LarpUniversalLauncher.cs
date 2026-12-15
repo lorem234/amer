@@ -1408,7 +1408,7 @@ namespace AmerLauncher
         private CardPanel _cardHero;
         private TableLayoutPanel _bentoGrid;
         private Label _lblHeroStatus, _lblPreloadStat, _lblFactsBar, _lblReadinessPill, _lblFgTileDesc;
-        private AccentButton _btnPlay, _btnStop, _btnPreload, _btnMissingFix;
+        private AccentButton _btnPlay, _btnStop, _btnPreload, _btnMissingFix, _btnSeriesS;
         private ProgressBar _progPreload;
 
         // Quick Settings on Play (synced live with Settings)
@@ -1629,6 +1629,9 @@ namespace AmerLauncher
             _btnMissingFix = new AccentButton("Fix Setup") { Location = P(450, 27), Size = Z(142, 34), Visible = false };
             _btnMissingFix.Click += (s, e) => HandleMissingFixClick();
 
+            _btnSeriesS = new AccentButton("Series S 30 FPS") { Size = _btnMissingFix.Size, Location = _btnMissingFix.Location, Visible = false };
+            _btnSeriesS.Click += (s, e) => LaunchGame(false, true);
+
             _btnPreload = new AccentButton("Compile Shaders") { Location = P(600, 27), Size = Z(134, 34) };
             _btnPreload.Click += (s, e) => LaunchGame(true);
 
@@ -1638,7 +1641,7 @@ namespace AmerLauncher
             _btnStop = new AccentButton("\u25A0  STOP") { Location = P(744, 24), Size = Z(148, 40), DangerStyle = true, Visible = false };
             _btnStop.Click += (s, e) => StopActiveProcess();
 
-            _cardHero.Controls.AddRange(new Control[] { lblHero, _lblHeroStatus, _progPreload, _lblPreloadStat, _btnMissingFix, _btnPreload, _btnPlay, _btnStop });
+            _cardHero.Controls.AddRange(new Control[] { lblHero, _lblHeroStatus, _progPreload, _lblPreloadStat, _btnMissingFix, _btnSeriesS, _btnPreload, _btnPlay, _btnStop });
             _cardHero.Resize += (s, e) =>
             {
                 int r = _cardHero.ClientSize.Width - S(18);
@@ -1646,6 +1649,7 @@ namespace AmerLauncher
                 _btnStop.Left = _btnPlay.Left;
                 _btnPreload.Left = _btnPlay.Left - _btnPreload.Width - S(10);
                 _btnMissingFix.Left = _btnPreload.Left - _btnMissingFix.Width - S(10);
+                _btnSeriesS.Left = _btnMissingFix.Left;
                 _lblHeroStatus.Width = Math.Max(S(200), _btnMissingFix.Left - S(32));
             };
 
@@ -2824,6 +2828,8 @@ namespace AmerLauncher
 
             bool busy = _downloadingRuntimes || (_activeProc != null && !_activeProc.HasExited);
             _btnMissingFix.Visible = !busy && !string.IsNullOrEmpty(_missingAction);
+            _btnSeriesS.Visible = !busy && string.IsNullOrEmpty(_missingAction) && hasExe &&
+                !isLegacyBin && _gpu.IsNvidia && hasDlss;
 
             if (busy) return;
             if (!hasExe) _lblHeroStatus.Text = "Missing " + (isLegacyBin ? @"bin\legacy\larp-loren-legacy.exe" : @"bin\larp-loren.exe") + " in " + _larpRoot;
@@ -2835,7 +2841,7 @@ namespace AmerLauncher
             else if (_missingAction == "pagefile_missing" || _missingAction == "pagefile_low") _lblHeroStatus.Text = pfHeroMsg;
             else if (_missingAction == "nv_heap") _lblHeroStatus.Text = "NVIDIA Shader Heap is 512 MiB (can cause 0x887A0005 crash) \u2014 click Fix Shader Heap.";
             else if (_missingAction == "gpu_pref") _lblHeroStatus.Text = "High-Perf GPU preference not set for " + Path.GetFileName(larpExe) + " \u2014 click Set High-Perf GPU.";
-            else _lblHeroStatus.Text = "";
+            else _lblHeroStatus.Text = _btnSeriesS.Visible ? "Series S 30 FPS uses 1080p DLSS without frame generation." : "";
         }
 
         private void FixAllRecommendedSetup()
@@ -2931,12 +2937,35 @@ namespace AmerLauncher
         // ====================================================================
         // Launch Engine (Silent Universal Best Practices Under the Hood)
         // ====================================================================
-        private void LaunchGame(bool precompile)
+        // Only change the environment of this run. In particular, leave the
+        // user's normal Play settings, including the 6 GB toggle, untouched.
+        internal static void ApplySeriesS30(Dictionary<string, string> env)
+        {
+            env["LARP_SERIES_S_30"] = "1";
+            env["LARP_RESOLUTION"] = "1920x1080";
+            env["LARP_FRAME_RATE"] = "30";
+            env["LARP_FRAME_GENERATION"] = "off";
+            env["LARP_REFLEX"] = "off";
+            env["LARP_UPSCALER"] = "dlss";
+            env["LARP_UPSCALER_SCALE"] = "0.50";
+            env["LARP_DLSS_PRESET"] = "M";
+            env["LARP_SHARPENING"] = "0";
+            env["LARP_UI_HALF"] = "1";
+            env["LARP_TEXTURE_AT_CACHE"] = "1";
+            env["LARP_SEND_AS_PREPARED"] = "1";
+            env["LARP_PRESENT_QUEUE"] = "1";
+            foreach (string key in new[] { "LARP_TIER_A_TUNE", "LARP_EXTREME_TUNE", "LARP_FORCE_AF",
+                                           "LARP_FRAME_GENERATOR", "LARP_MFG_UNLOCKER", "LARP_FG_TURN_RESET", "LARP_RENDER_SCALE" })
+                env.Remove(key);
+        }
+
+        private void LaunchGame(bool precompile, bool seriesS30 = false)
         {
             if (_downloadingRuntimes || (_activeProc != null && !_activeProc.HasExited)) return;
 
             string effMode = EffectiveGpuMode();
             bool isLegacyBin = effMode != "Standard";
+            if (seriesS30 && (isLegacyBin || !_gpu.IsNvidia || !HasDlssCore() || precompile)) return;
             string larpExe = Path.Combine(_larpRoot, isLegacyBin ? @"bin\legacy\larp-loren-legacy.exe" : @"bin\larp-loren.exe");
             if (!File.Exists(larpExe)) { MessageBox.Show((isLegacyBin ? @"bin\legacy\larp-loren-legacy.exe" : @"bin\larp-loren.exe") + " not found in " + _larpRoot, "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
 
@@ -3165,14 +3194,15 @@ namespace AmerLauncher
             }
             else { env["LARP_PRESENT_QUEUE"] = _gpu.IsNvidia ? "1" : "0"; }
 
+            if (seriesS30) ApplySeriesS30(env);
             args.Add("run");
             args.Add("\"" + gameExe + "\"");
             args.Add("--console");
-            args.Add(_cfg.Console);
+            args.Add(seriesS30 ? "series-s" : _cfg.Console);
             args.Add("--execute");
 
             int streamMb;
-            if (_cfg.StreamBudget != "Auto" && int.TryParse(_cfg.StreamBudget, out streamMb) && streamMb > 0)
+            if (!seriesS30 && _cfg.StreamBudget != "Auto" && int.TryParse(_cfg.StreamBudget, out streamMb) && streamMb > 0)
             { args.Add("--stream-budget"); args.Add(streamMb.ToString(CultureInfo.InvariantCulture)); }
 
             if (_cfg.SkipIntro) { args.Add("--"); args.Add("-skipToIIS"); }
@@ -3232,6 +3262,7 @@ namespace AmerLauncher
                 _activeProc.BeginErrorReadLine();
 
                 SetRunningUiState(true, precompile);
+                if (seriesS30) _lblHeroStatus.Text = "Series S · 1080p DLSS · 30 FPS target · Frame generation off";
                 if (_cfg.AfterLaunch == "minimize" && !precompile) { WindowState = FormWindowState.Minimized; NativeApi.TrimWorkingSet(); }
             }
             catch (Exception ex)
@@ -3313,6 +3344,7 @@ namespace AmerLauncher
             _btnPlay.Enabled = !running;
             _btnPlay.Visible = !running;
             _btnPreload.Enabled = !running;
+            _btnSeriesS.Enabled = !running;
             _btnStop.Visible = running;
             if (running) _btnStop.BringToFront();
             _progPreload.Visible = running && precompile;
@@ -4041,6 +4073,7 @@ namespace AmerLauncher
             _downloadingRuntimes = active;
             _btnPlay.Enabled = !active;
             _btnPreload.Enabled = !active;
+            _btnSeriesS.Enabled = !active;
             if (_btnDlDlss != null) _btnDlDlss.Enabled = !active;
             if (_btnDlFsr != null) _btnDlFsr.Enabled = !active;
             if (_btnFixAllSetup != null && active) _btnFixAllSetup.Enabled = false;

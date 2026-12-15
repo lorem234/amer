@@ -8,6 +8,12 @@ use anyhow::{Context, Result};
 
 use crate::policy::ensure_outside_repo;
 
+/// Per-launch profile. Never infer it from a 30 FPS cap on ordinary Play.
+pub fn series_s_30() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LARP_SERIES_S_30"))
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Config {
     /// The user's dump of the title (`LARP_GAME_DIR`).

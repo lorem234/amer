@@ -12,6 +12,16 @@ The standard runtime includes [sov87's weather fix](https://github.com/sov87/lar
 
 For optional No-RT or Legacy mode, name the separate copy of the stock legacy executable `bin\legacy\larp-loren-legacy.exe`. This prebuilt fallback keeps its own `cache\legacy` and lacks the changes in the standard runtime.
 
+## Series S at 30 FPS
+
+With an NVIDIA RTX GPU, the Standard runtime, ray tracing and DLSS installed, choose **Series S 30 FPS** on the Play tab once setup is ready. The normal **Play** button still launches your saved configuration. Both buttons use the same Loren saves and caches.
+
+* The preset requests a 30 FPS cap with frame generation and Reflex off. DLSS Performance (0.50 scale, preset M) reconstructs a 1920×1080 output. The internal resolution is lower than the console's usual render scale.
+* The title supplies its Series S lighting, shadows, mip bias and draw distances. The preset skips custom engine quality overrides, including the flicker and road adjustments below, for this launch. Regular Play retains them.
+* The HUD uses 1080p targets on eligible low-memory GPUs. Texture streaming uses the automatic budget with full texture detail. Recording threads reuse texture lookups and can send ready work to the GPU during large submissions. Frame waits adjust their final busy wait to the scheduler's wake-up delay.
+
+Compare the same scene on both buttons after the initial pipeline scan. In `logs\play.log`, check the DLSS output, `process CPU`, `fps`, and `card memory` lines. The CPU reading averages work across all runtime threads in units of logical cores. Repeated stream refusals or increasing shared memory can indicate memory pressure. A 30 FPS cap cannot guarantee that every scene finishes in 33.3 ms.
+
 ## Flickering shadows and grainy roads
 
 These two adjustments work with the existing launcher. Each can be changed independently. Compare the same view in daylight after restarting the game, keeping the render scale and frame generation unchanged.

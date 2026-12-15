@@ -33,11 +33,11 @@ jobs:
             ~/.cargo/registry/cache
             target/debug
           key: windows-2025-test-v1-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', '**/Cargo.toml') }}
-      - name: Test weather hooks
-        run: cargo test --locked -p larp-game --lib weather_hook_table_is_consistent
-      - name: Test render barriers and pipeline cache identity
+      - name: Test weather hooks and Series S visual defaults
+        run: cargo test --locked -p larp-game --lib -- weather_hook_table_is_consistent series_s_30_keeps_personal_settings
+      - name: Test pacing, render barriers, texture lookup and pipeline caching
         run: |
-          cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests::
+          cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests:: frame::tests:: texture_at_cache_tests:: sendprep::tests::
 
   windows:
     runs-on: windows-2025
@@ -65,6 +65,23 @@ jobs:
       - name: Compile isolated launcher
         shell: powershell
         run: ./launcher/build-gui.ps1 -OutputPath "$pwd/dist/AmerLoren.exe"
+      - name: Verify the Series S profile on the compiled launcher
+        shell: powershell
+        run: |
+          $assembly = [Reflection.Assembly]::LoadFrom("$pwd/dist/AmerLoren.exe")
+          $type = $assembly.GetType('AmerLauncher.LauncherForm', $true)
+          $method = $type.GetMethod('ApplySeriesS30', [Reflection.BindingFlags]'NonPublic, Static')
+          $vars = [Collections.Generic.Dictionary[string,string]]::new()
+          $vars['LARP_DATA_DIR'] = 'isolated'
+          $vars['LARP_FRAME_GENERATION'] = '2x'
+          $vars['LARP_TIER_A_TUNE'] = '1'
+          $vars['LARP_FRAME_GENERATOR'] = 'dlss'
+          $method.Invoke($null, [object[]]@(,$vars))
+          if ($vars['LARP_RESOLUTION'] -ne '1920x1080' -or $vars['LARP_UPSCALER'] -ne 'dlss' -or
+              $vars['LARP_FRAME_RATE'] -ne '30' -or $vars['LARP_FRAME_GENERATION'] -ne 'off' -or
+              $vars['LARP_DATA_DIR'] -ne 'isolated' -or $vars['LARP_UI_HALF'] -ne '1' -or
+              $vars['LARP_SERIES_S_30'] -ne '1' -or $vars.ContainsKey('LARP_FRAME_GENERATOR') -or
+              $vars.ContainsKey('LARP_TIER_A_TUNE')) { throw 'Series S profile mismatch' }
       - name: Use the repository Rust toolchain
         run: rustc -Vv
       - name: Build runtime

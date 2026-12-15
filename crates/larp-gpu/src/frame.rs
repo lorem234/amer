@@ -29,27 +29,30 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// frame pacing without burning CPU when `wait == 0`.
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
 
-/// Splits a wait duration into `(coarse_sleep, should_spin)`: returns
-/// `(ZERO, false)` for zero waits (zero overhead when GPU-bound/uncapped),
-/// otherwise sleeps up to [`SPIN_MARGIN`] before the deadline and spins the tail.
-fn sleep_spin_split(wait: Duration) -> (Duration, bool) {
-    if wait.is_zero() {
-        (Duration::ZERO, false)
-    } else if wait > SPIN_MARGIN {
-        (wait - SPIN_MARGIN, true)
-    } else {
-        (Duration::ZERO, true)
-    }
+/// Adapt to how late this thread actually wakes. Increase the margin
+/// immediately on a late wake and decay slowly on punctual ones.
+fn next_margin(previous: Duration, oversleep: Duration) -> Duration {
+    const GUARD: Duration = Duration::from_micros(250);
+    (previous - previous / 16).max(oversleep.saturating_add(GUARD)).min(SPIN_MARGIN)
 }
 
 fn wait_precise(wait: Duration) {
-    let (sleep_for, spin) = sleep_spin_split(wait);
-    if !spin {
+    if wait.is_zero() {
         return;
     }
-    let deadline = Instant::now() + wait;
+    thread_local! {
+        static MARGIN: std::cell::Cell<Duration> = const { std::cell::Cell::new(SPIN_MARGIN) };
+    }
+    let adaptive = larp_core::config::series_s_30();
+    let margin = if adaptive { MARGIN.get() } else { SPIN_MARGIN };
+    let sleep_for = wait.saturating_sub(margin);
+    let start = Instant::now();
+    let deadline = start + wait;
     if !sleep_for.is_zero() {
         std::thread::sleep(sleep_for);
+        if adaptive {
+            MARGIN.set(next_margin(margin, start.elapsed().saturating_sub(sleep_for)));
+        }
     }
     while Instant::now() < deadline {
         std::hint::spin_loop();
@@ -241,13 +244,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {
-        assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, false));
-        assert_eq!(sleep_spin_split(Duration::from_micros(500)), (Duration::ZERO, true));
-        assert_eq!(sleep_spin_split(SPIN_MARGIN), (Duration::ZERO, true));
-        assert_eq!(
-            sleep_spin_split(Duration::from_micros(16_667)),
-            (Duration::from_micros(16_667 - 1500), true)
-        );
+    fn margin_shrinks_on_time_and_recovers_on_late_wakes() {
+        let mut margin = SPIN_MARGIN;
+        for _ in 0..60 {
+            margin = next_margin(margin, Duration::ZERO);
+        }
+        assert_eq!(margin, Duration::from_micros(250));
+        assert_eq!(next_margin(margin, Duration::from_micros(800)), Duration::from_micros(1050));
+        assert_eq!(next_margin(margin, Duration::MAX), SPIN_MARGIN);
+        assert_eq!(Duration::from_micros(100).saturating_sub(margin), Duration::ZERO);
+        wait_precise(Duration::ZERO);
     }
 }

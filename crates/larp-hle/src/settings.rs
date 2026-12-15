@@ -651,6 +651,10 @@ pub fn load(path: PathBuf) {
             path.display()
         );
     }
+    let series_s_30 = larp_core::config::series_s_30();
+    if series_s_30 {
+        println!("settings       Series S 30 FPS: using the title's scene quality and texture settings for this launch");
+    }
     for e in file.entries() {
         // Read by `larp run` before the title starts.
         if LAYER_KEYS.contains(&e.key) {
@@ -665,6 +669,10 @@ pub fn load(path: PathBuf) {
             );
             continue;
         };
+        // Keep the original file, including any per-user overrides, for Play.
+        if series_s_30 && o.def.use_console_visuals() {
+            continue;
+        }
         match parse(o.def, e.value) {
             Some(pick) => o.wanted = pick,
             None => tracing::warn!(

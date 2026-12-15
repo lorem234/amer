@@ -16843,6 +16843,19 @@ impl Headline {
     }
 }
 
+/// User and kernel time for all runtime threads, in 100 ns units.
+/// Sample only when printing a report, never on the per-draw path.
+fn process_cpu_ticks() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the current process and four distinct, writable FILETIMEs.
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    (ok != 0).then(|| ticks(kernel) + ticks(user))
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -16852,6 +16865,7 @@ struct Meter {
     /// that only that line takes are divided by. `frames` is the last
     /// second's, and the line is logged every fifth second.
     line_frames: u64,
+    cpu_ticks: Option<u64>,
     /// The logged line's figures since it was last logged.
     headline: Headline,
     drawn: u64,
@@ -16873,6 +16887,7 @@ impl Meter {
             since: now,
             frames: 0,
             line_frames: 0,
+            cpu_ticks: process_cpu_ticks(),
             headline: Headline::default(),
             drawn: crate::draw::drawn(),
             logged: now,
@@ -17115,10 +17130,19 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
         if now.saturating_duration_since(self.logged) >= std::time::Duration::from_secs(5) {
+            let elapsed = now.saturating_duration_since(self.logged).as_secs_f64();
             self.logged = now;
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
+            let current = process_cpu_ticks();
+            if let (Some(start), Some(end)) = (self.cpu_ticks, current) {
+                let seconds = end.saturating_sub(start) as f64 / 10_000_000.0;
+                let cores = seconds / elapsed;
+                let cpu_ms = seconds * 1000.0 / line_frames.max(1.0);
+                tracing::info!("process CPU: {cores:.2} logical cores on average, {cpu_ms:.1} ms across threads per frame");
+            }
+            self.cpu_ticks = current;
             self.intervals_line();
             crate::submitahead::line(line_frames);
             #[cfg(feature = "diagnostics")]

@@ -184,6 +184,16 @@ pub struct Setting {
     pub env: Option<&'static str>,
 }
 
+impl Setting {
+    /// Let the selected console supply its scene quality and texture detail.
+    /// Keep personal options such as language, prompts and first-person view.
+    pub fn use_console_visuals(&self) -> bool {
+        self.page == Page::Untested
+            || matches!(self.target, Target::TextureDetail)
+            || matches!(self.key, "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale")
+    }
+}
+
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
@@ -643,6 +653,17 @@ pub const SETTINGS: &[Setting] = &[
 #[cfg(test)]
 mod renamed_tests {
     use super::{RENAMED_KEYS, SETTINGS, renamed_key};
+
+    #[test]
+    fn series_s_30_keeps_personal_settings_and_uses_title_graphics() {
+        let stock = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap().use_console_visuals();
+        for key in ["global_illumination_quality", "texture_level_bias", "texture_detail", "directional_shadow_quality", "taa"] {
+            assert!(stock(key), "{key}");
+        }
+        for key in ["first_person", "language", "hud_scale", "frame_rate", "upscaler", "resolution"] {
+            assert!(!stock(key), "{key}");
+        }
+    }
 
     #[test]
     fn a_renamed_key_leads_to_an_option_and_its_old_key_is_no_option() {
