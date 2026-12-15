@@ -1355,6 +1355,8 @@ struct Resource {
 /// lists that name it).
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    /// Computed once from the actual placement and immutable resource description.
+    pub(crate) discard: crate::barriers::DiscardClear,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
     /// has it (`crate::barriers`; applied as each list is submitted,
@@ -1842,7 +1844,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+    let Some((texture, casts, pooled)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -1872,7 +1874,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             "depth textures: one with unordered access made (twin deferred)"
         );
     }
-    let mut host = HostTexture::new(texture, layout);
+    let mut host = HostTexture::new(texture, layout, pooled);
     host.filled = fills(&r.desc);
     host.readback = readback;
     if !casts.is_empty() {
@@ -2154,7 +2156,7 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32, pooled: bool) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -2162,6 +2164,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
+            discard: crate::barriers::DiscardClear::for_texture(&desc, pooled),
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
             texture,
@@ -2187,7 +2190,7 @@ impl HostTexture {
     /// A texture of the layer's own that rests in legacy state `rest`
     /// ([`HostTexture::rest`]).
     fn own(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
-        let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
+        let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON, false);
         own.rest = Some(rest);
         own
     }
@@ -2487,7 +2490,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, bool)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2744,7 +2747,7 @@ fn host_texture(
             if half || half_depth {
                 crate::ui_half::halved(&t);
             }
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), pooled.get()))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");

@@ -1,0 +1,56 @@
+name: AMER Loren Windows
+on:
+  push:
+    branches: [codex/loren-weather-water]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      LARP_BUILD: 5.2.5-loren
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile isolated launcher
+        shell: powershell
+        run: ./launcher/build-gui.ps1 -OutputPath "$pwd/dist/AmerLoren.exe"
+      - name: Use the repository Rust toolchain
+        run: rustc -Vv
+      - name: Test weather hooks
+        run: cargo test --locked -p larp-game --lib weather_hook_table_is_consistent
+      - name: Test render barriers and pipeline cache identity
+        run: cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests::
+      - name: Build runtime
+        run: cargo build --locked --release --bin larp
+      - name: Smoke test isolated paths outside the checkout
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'AMER Loren'
+          New-Item -ItemType Directory -Path "$root/bin" | Out-Null
+          Copy-Item target/release/larp.exe "$root/bin/larp-loren.exe"
+          $env:LARP_CACHE_DIR = $env:LARP_DATA_DIR = "$env:RUNNER_TEMP/other"
+          $config = & "$root/bin/larp-loren.exe" config | Out-String
+          Write-Host $config
+          if ($LASTEXITCODE -ne 0 -or !$config.Contains("$root\cache") -or !$config.Contains("$root\data") -or
+              !(Test-Path "$root/cache/pipelines") -or $config.Contains($env:LARP_CACHE_DIR)) {
+            throw "Portable cache or data isolation failed"
+          }
+          New-Item -ItemType Directory -Path dist/bin | Out-Null
+          Copy-Item "$root/bin/larp-loren.exe" dist/bin/
+          Copy-Item CREDITS.md,LICENSE dist/
+          Get-FileHash dist/AmerLoren.exe,dist/bin/larp-loren.exe | Format-List
+      # This is an overlay for a separate v5.2.5 runtime directory. Keep
+      # its original replacement shaders and third-party DLLs byte-for-byte.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AMER-Loren-Win64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

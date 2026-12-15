@@ -22,6 +22,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod weather;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -176,10 +177,10 @@ enum Command {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
-        /// Remove the "Larp (shader heap)" profile (requires Administrator).
+        /// Remove the AMER Loren shader heap profile (requires Administrator).
         #[arg(long, conflicts_with_all = ["mb", "exes"])]
         remove: bool,
-        /// Extra executable names to include alongside `larp.exe`.
+        /// Extra executable names to include alongside `larp-loren.exe`.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
@@ -212,7 +213,42 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+/// Keep direct starts and title relaunches on the same paths as the launcher.
+/// Only the packaged executable opts in. Cargo's tools retain their CLI paths.
+#[cfg(windows)]
+fn portable_paths() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    if !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("larp-loren.exe")) {
+        return Ok(());
+    }
+    let bin = exe.parent().unwrap();
+    anyhow::ensure!(bin.ends_with("bin"), "AMER Loren must run from its own bin folder");
+    let root = bin.parent().unwrap();
+    anyhow::ensure!(
+        !bin.join("larp.exe").exists() && !root.join("AmerLauncher.exe").exists(),
+        "AMER Loren needs a folder separate from the original AMER installation"
+    );
+    std::env::set_current_dir(root)?;
+    for (key, relative) in [
+        ("LARP_CACHE_DIR", "cache"),
+        ("LARP_PIPELINE_CACHE_DIR", "cache/pipelines"),
+        ("LARP_DATA_DIR", "data"),
+        ("LOCALAPPDATA", "local"),
+        ("TEMP", "temp"),
+        ("TMP", "temp"),
+    ] {
+        let dir = root.join(relative);
+        larp_core::policy::ensure_outside_repo(&dir)?;
+        std::fs::create_dir_all(&dir)?;
+        // SAFETY: Windows only, before starting any worker threads.
+        unsafe { std::env::set_var(key, dir) };
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    portable_paths()?;
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");

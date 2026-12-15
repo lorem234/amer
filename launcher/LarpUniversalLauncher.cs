@@ -23,10 +23,10 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("AMER Launcher")]
-[assembly: AssemblyProduct("AMER")]
-[assembly: AssemblyVersion("5.2.3.0")]
-[assembly: AssemblyFileVersion("5.2.3.0")]
+[assembly: AssemblyTitle("AMER Loren Launcher")]
+[assembly: AssemblyProduct("AMER Loren")]
+[assembly: AssemblyVersion("5.2.5.0")]
+[assembly: AssemblyFileVersion("5.2.5.0")]
 
 namespace AmerLauncher
 {
@@ -41,6 +41,13 @@ namespace AmerLauncher
             try { SetProcessDPIAware(); } catch { }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            string root = AppDomain.CurrentDomain.BaseDirectory;
+            if (File.Exists(Path.Combine(root, @"bin\larp.exe")) || File.Exists(Path.Combine(root, "AmerLauncher.exe")))
+            {
+                MessageBox.Show("AMER Loren needs its own folder. Keep the original AMER installation separate.",
+                    "AMER Loren", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             Application.Run(new LauncherForm());
         }
     }
@@ -1379,8 +1386,6 @@ namespace AmerLauncher
         private Process _activeProc;
         private string _activeKind = "";
         private bool _downloadingRuntimes = false;
-        private bool _checkingUpdates = false;
-        private AppUpdater.ReleaseInfo _pendingUpdate = null;
         private string _missingAction = "";
         private int? _nvShaderHeapMb = null;
         private bool _pagefilePrompted = false;
@@ -1452,11 +1457,10 @@ namespace AmerLauncher
         private readonly List<Label> _mutedLabels = new List<Label>();
         private readonly List<Label> _titleLabels = new List<Label>();
         private readonly ToolTip _toolTip = new ToolTip();
-        private string _importedSaveNotice = "";
 
         public LauncherForm()
         {
-            _larpRoot = ResolveLarpRoot();
+            _larpRoot = AppDomain.CurrentDomain.BaseDirectory;
             _configPath = Path.Combine(_larpRoot, "launcher-config.ini");
             _gpu = NativeApi.DetectPrimaryGpu();
             _nativeRes = NativeApi.GetCurrentResolution();
@@ -1467,10 +1471,9 @@ namespace AmerLauncher
             _cfg = LauncherConfig.Load(_configPath, _gpu, _nativeRes);
             _pal = _cfg.Theme == "light" ? Palette.Light() : Palette.Dark();
             _gameDir = LoadGameDir();
-            TryAutoImportAppDataSaves();
 
             AutoScaleMode = AutoScaleMode.None;
-            Text = "AMER";
+            Text = "AMER Loren";
             Size = Z(940, 610);
             MinimumSize = Z(860, 560);
             StartPosition = FormStartPosition.CenterScreen;
@@ -1484,7 +1487,7 @@ namespace AmerLauncher
             ApplyTheme();
             SwitchPage("Play");
 
-            Shown += (s, e) => { _btnPlay.Focus(); StartNvHeapCheckAsync(); CheckForUpdatesAsync(false); };
+            Shown += (s, e) => { _btnPlay.Focus(); StartNvHeapCheckAsync(); };
             FormClosing += (s, e) => { RestoreDisplayIfSwitched(); CloseLogWriter(); };
         }
 
@@ -1492,16 +1495,6 @@ namespace AmerLauncher
         {
             base.OnHandleCreated(e);
             NativeApi.SetTitleBarTheme(Handle, _pal.IsDark);
-        }
-
-        private static string ResolveLarpRoot()
-        {
-            string exeDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
-            if (File.Exists(Path.Combine(exeDir, @"bin\larp.exe"))) return exeDir;
-            string parent = Directory.GetParent(exeDir) != null ? Directory.GetParent(exeDir).FullName : exeDir;
-            if (File.Exists(Path.Combine(parent, @"bin\larp.exe"))) return parent;
-            if (File.Exists(@"D:\Larp\bin\larp.exe")) return @"D:\Larp";
-            return exeDir;
         }
 
         private string LoadGameDir()
@@ -1540,7 +1533,7 @@ namespace AmerLauncher
             _lblBrandMain = new Label { Text = "AMER", Location = P(60, 10), AutoSize = true, Font = new Font("Segoe UI", 11.2f, FontStyle.Bold) };
             _titleLabels.Add(_lblBrandMain);
 
-            _lblVersionCaption = new Label { Text = "v" + AppVersion, Location = P(61, 32), Size = Z(86, 15), AutoEllipsis = true, Font = new Font("Segoe UI", 7.6f) };
+            _lblVersionCaption = new Label { Text = "Loren v" + AppVersion, Location = P(61, 32), Size = Z(86, 15), AutoEllipsis = true, Font = new Font("Segoe UI", 7.6f) };
             _mutedLabels.Add(_lblVersionCaption);
 
             _navPlay = new NavButton("play", "Play", _dpi, 88) { Location = P(158, 10) };
@@ -1553,7 +1546,7 @@ namespace AmerLauncher
             _navSettings.Click += (s, e) => SwitchPage("Settings");
             _navLogs.Click += (s, e) => SwitchPage("Logs");
 
-            _btnCheckUpdate = new AccentButton("Check Update") { Location = P(700, 14), Size = Z(116, 30) };
+            _btnCheckUpdate = new AccentButton("GitHub Builds") { Location = P(700, 14), Size = Z(116, 30) };
             _btnCheckUpdate.Click += (s, e) => OnCheckUpdateClicked();
             _btnThemeToggle = new AccentButton("Dark") { Location = P(824, 14), Size = Z(94, 30) };
             _btnThemeToggle.Click += (s, e) =>
@@ -1866,21 +1859,21 @@ namespace AmerLauncher
             cacheBox.Controls.AddRange(new Control[] { _lblCacheVal, bClearCache });
 
             Panel updateBox = new Panel { Size = Z(290, 30), BackColor = Color.Transparent };
-            _lblAdvUpdateVal = new Label { Text = _pendingUpdate != null ? ("New: " + _pendingUpdate.TagName) : ("v" + AppVersion), Location = P(0, 6), Size = Z(134, 20), AutoEllipsis = true, TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 8.2f) };
+            _lblAdvUpdateVal = new Label { Text = "Loren v" + AppVersion, Location = P(0, 6), Size = Z(134, 20), AutoEllipsis = true, TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 8.2f) };
             _mutedLabels.Add(_lblAdvUpdateVal);
-            _btnAdvCheckUpdate = new AccentButton(_pendingUpdate != null ? "Update Now" : "Check Update") { Location = P(142, 0), Size = Z(148, 30) };
+            _btnAdvCheckUpdate = new AccentButton("GitHub Builds") { Location = P(142, 0), Size = Z(148, 30) };
             _btnAdvCheckUpdate.Click += (s, e) => OnCheckUpdateClicked();
             updateBox.Controls.AddRange(new Control[] { _lblAdvUpdateVal, _btnAdvCheckUpdate });
 
             AddRow(flp, "Game Directory", "Folder containing game_scarlett_master.exe.", folderBox);
             AddRow(flp, "Upscaler DLLs", "SHA-256 verified NVIDIA DLSS & AMD FSR DLLs in bin\\.", rtBox);
-            AddRow(flp, "Windows GPU Preference", "Force discrete GPU (High Performance) for larp.exe.", gpuBox);
+            AddRow(flp, "Windows GPU Preference", "Force discrete GPU (High Performance) for larp-loren.exe.", gpuBox);
             if (_gpu.IsNvidia) AddRow(flp, "NVIDIA Shader Heap", "Raise driver shader heap (1024+ MiB) to prevent 0x887A0005 crashes.", nvHeapBox);
             AddRow(flp, "Windows Pagefile", "Virtual memory commit limit (>= 28 GB total recommended on <= 16 GB RAM).", pagefileBox);
             AddRow(flp, "Drive Space (Cache)", "Free space on AMER's drive for rolling streaming cache (>= 10 GB recommended).", diskBox);
             AddRow(flp, "Import Saves", "Copy saves from another Larp / VODKA folder (auto-backups current saves).", savesBox);
             AddRow(flp, "Shader Cache", "Delete old compiled shaders & driver PSO blobs (keeps saves & settings).", cacheBox);
-            AddRow(flp, "AMER Updates", "Check GitHub releases for new AMER builds (preserves saves & settings).", updateBox);
+            AddRow(flp, "AMER Loren Builds", "View Windows builds for this fork on GitHub Actions.", updateBox);
 
             _pageSetup.Controls.Add(listCard);
             _pageSetup.Controls.Add(MakeSpacer(S(14)));
@@ -1969,7 +1962,7 @@ namespace AmerLauncher
             _tgStrictAlias = new ToggleSwitch(_dpi);
 
             AddRow(flp, "GPU Mode", "Auto picks Standard (RTX/RX 6000+), No-RT (GTX 16xx), or Legacy (GTX 10xx + meshemu).", _ddGpuMode);
-            AddRow(flp, "Ray Tracing", "ON: full DXR 1.1 ray tracing (bin\\larp.exe). OFF: No-RT ambient stand-in via larp-legacy (higher FPS, lower lighting/reflection fidelity).", _tgRt);
+            AddRow(flp, "Ray Tracing", "ON: full DXR 1.1 ray tracing (bin\\larp-loren.exe). OFF: No-RT ambient stand-in via larp-legacy (higher FPS, lower lighting/reflection fidelity).", _tgRt);
             AddRow(flp, "Upscaler", "NVIDIA DLSS, AMD/Universal FSR, DittoSR, or Off.", _segUpscaler);
             AddRow(flp, "Render Scale", "0.50 Performance, 0.58 Balanced, 0.667 Quality, 1.00 Native.", _ddScale);
             AddRow(flp, "DLSS Preset", "DLSS model preset (M for RTX 40/50, E recommended on RTX 20/30).", _ddDlssPreset);
@@ -2725,7 +2718,7 @@ namespace AmerLauncher
 
             string effMode = EffectiveGpuMode();
             bool isLegacyBin = effMode != "Standard";
-            string larpExe = Path.Combine(_larpRoot, isLegacyBin ? @"bin\legacy\larp-legacy.exe" : @"bin\larp.exe");
+            string larpExe = Path.Combine(_larpRoot, isLegacyBin ? @"bin\legacy\larp-loren-legacy.exe" : @"bin\larp-loren.exe");
             bool hasExe = File.Exists(larpExe);
             bool hasMeshemu = effMode != "Legacy" || File.Exists(Path.Combine(_larpRoot, @"bin\legacy\meshemu\d3d12.dll"));
             bool hasGame = !string.IsNullOrEmpty(_gameDir) && File.Exists(Path.Combine(_gameDir, "game_scarlett_master.exe"));
@@ -2833,7 +2826,7 @@ namespace AmerLauncher
             _btnMissingFix.Visible = !busy && !string.IsNullOrEmpty(_missingAction);
 
             if (busy) return;
-            if (!hasExe) _lblHeroStatus.Text = "Missing " + (isLegacyBin ? @"bin\legacy\larp-legacy.exe" : @"bin\larp.exe") + " in " + _larpRoot;
+            if (!hasExe) _lblHeroStatus.Text = "Missing " + (isLegacyBin ? @"bin\legacy\larp-loren-legacy.exe" : @"bin\larp-loren.exe") + " in " + _larpRoot;
             else if (!hasMeshemu) _lblHeroStatus.Text = "Missing bin\\legacy\\meshemu\\d3d12.dll for Legacy GPU mode.";
             else if (_missingAction == "game") _lblHeroStatus.Text = "Select your GTA VI game folder to get started.";
             else if (_missingAction == "dlss") _lblHeroStatus.Text = "Missing bin\\dlss\\nvngx_dlss.dll \u2014 click Download DLSS.";
@@ -2842,15 +2835,14 @@ namespace AmerLauncher
             else if (_missingAction == "pagefile_missing" || _missingAction == "pagefile_low") _lblHeroStatus.Text = pfHeroMsg;
             else if (_missingAction == "nv_heap") _lblHeroStatus.Text = "NVIDIA Shader Heap is 512 MiB (can cause 0x887A0005 crash) \u2014 click Fix Shader Heap.";
             else if (_missingAction == "gpu_pref") _lblHeroStatus.Text = "High-Perf GPU preference not set for " + Path.GetFileName(larpExe) + " \u2014 click Set High-Perf GPU.";
-            else if (_pendingUpdate != null) _lblHeroStatus.Text = "Update available: AMER " + _pendingUpdate.TagName + " \u2014 click Check Update in the sidebar.";
-            else _lblHeroStatus.Text = _importedSaveNotice;
+            else _lblHeroStatus.Text = "";
         }
 
         private void FixAllRecommendedSetup()
         {
             if (_downloadingRuntimes) return;
-            string larpExe = Path.Combine(_larpRoot, @"bin\larp.exe");
-            string legacyExe = Path.Combine(_larpRoot, @"bin\legacy\larp-legacy.exe");
+            string larpExe = Path.Combine(_larpRoot, @"bin\larp-loren.exe");
+            string legacyExe = Path.Combine(_larpRoot, @"bin\legacy\larp-loren-legacy.exe");
             bool hasGame = !string.IsNullOrEmpty(_gameDir) && File.Exists(Path.Combine(_gameDir, "game_scarlett_master.exe"));
             if (!hasGame) { BrowseGameFolder(); return; }
             if (File.Exists(larpExe) && !HasHighPerfGpuPref(larpExe)) EnsureHighPerfGpuSilent(larpExe);
@@ -2945,8 +2937,8 @@ namespace AmerLauncher
 
             string effMode = EffectiveGpuMode();
             bool isLegacyBin = effMode != "Standard";
-            string larpExe = Path.Combine(_larpRoot, isLegacyBin ? @"bin\legacy\larp-legacy.exe" : @"bin\larp.exe");
-            if (!File.Exists(larpExe)) { MessageBox.Show((isLegacyBin ? @"bin\legacy\larp-legacy.exe" : @"bin\larp.exe") + " not found in " + _larpRoot, "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
+            string larpExe = Path.Combine(_larpRoot, isLegacyBin ? @"bin\legacy\larp-loren-legacy.exe" : @"bin\larp-loren.exe");
+            if (!File.Exists(larpExe)) { MessageBox.Show((isLegacyBin ? @"bin\legacy\larp-loren-legacy.exe" : @"bin\larp-loren.exe") + " not found in " + _larpRoot, "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
 
             string legacyDir = Path.Combine(_larpRoot, @"bin\legacy");
             string legacyD3d12 = Path.Combine(legacyDir, "d3d12.dll");
@@ -2998,7 +2990,7 @@ namespace AmerLauncher
             {
                 DialogResult dr = MessageBox.Show(
                     "NVIDIA Shader Heap is at the 512 MiB driver default, which can cause 0x887A0005 Device Lost crashes.\n" +
-                    "Raise it for larp.exe now (1 Admin UAC prompt)?\n\n" +
+                    "Raise it for larp-loren.exe now (1 Admin UAC prompt)?\n\n" +
                     "Yes = Fix now\nNo = Launch anyway",
                     "AMER — NVIDIA Shader Heap",
                     MessageBoxButtons.YesNoCancel,
@@ -3080,6 +3072,14 @@ namespace AmerLauncher
 
             env["LARP_GAME_DIR"] = _gameDir;
             env["LARP_CACHE_DIR"] = Path.Combine(_larpRoot, cacheSubDir);
+            // Override absolute pipeline paths in imported settings in both modes.
+            env["LARP_PIPELINE_CACHE_DIR"] = Path.Combine(_larpRoot, cacheSubDir, "pipelines");
+            env["LOCALAPPDATA"] = Path.Combine(_larpRoot, "local");
+            env["TEMP"] = env["TMP"] = Path.Combine(_larpRoot, "temp");
+            Directory.CreateDirectory(env["LOCALAPPDATA"]);
+            Directory.CreateDirectory(env["TEMP"]);
+            string weather = Environment.GetEnvironmentVariable("LARP_WEATHER_FIX");
+            if (!string.IsNullOrWhiteSpace(weather)) env["LARP_WEATHER_FIX"] = weather;
             env["LARP_DATA_DIR"] = Path.Combine(_larpRoot, "data");
             env["LARP_DLSS_PATH"] = Path.Combine(_larpRoot, @"bin\dlss");
             env["LARP_FSR_PATH"] = Path.Combine(_larpRoot, @"bin\fsr");
@@ -3336,8 +3336,8 @@ namespace AmerLauncher
 
         private void ApplyWindowsHighPerfGpuPref()
         {
-            EnsureHighPerfGpuSilent(Path.Combine(_larpRoot, @"bin\larp.exe"));
-            string legacyExe = Path.Combine(_larpRoot, @"bin\legacy\larp-legacy.exe");
+            EnsureHighPerfGpuSilent(Path.Combine(_larpRoot, @"bin\larp-loren.exe"));
+            string legacyExe = Path.Combine(_larpRoot, @"bin\legacy\larp-loren-legacy.exe");
             if (File.Exists(legacyExe)) EnsureHighPerfGpuSilent(legacyExe);
             RefreshReadiness();
             MessageBox.Show("Windows High-Performance GPU preference applied for AMER binaries.", "AMER", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -3365,7 +3365,7 @@ namespace AmerLauncher
 
         private int? QueryNvShaderHeapSync()
         {
-            string larpExe = Path.Combine(_larpRoot, @"bin\larp.exe");
+            string larpExe = Path.Combine(_larpRoot, @"bin\larp-loren.exe");
             if (!_gpu.IsNvidia || !File.Exists(larpExe)) return null;
             try
             {
@@ -3400,8 +3400,8 @@ namespace AmerLauncher
         private void ApplyNvShaderHeap()
         {
             if (!_gpu.IsNvidia) return;
-            string larpExe = Path.Combine(_larpRoot, @"bin\larp.exe");
-            if (!File.Exists(larpExe)) { MessageBox.Show("bin\\larp.exe not found.", "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
+            string larpExe = Path.Combine(_larpRoot, @"bin\larp-loren.exe");
+            if (!File.Exists(larpExe)) { MessageBox.Show("bin\\larp-loren.exe not found.", "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
 
             int targetMb = _gpu.IsLowVram ? 1024 : 2048;
             try
@@ -3435,7 +3435,7 @@ namespace AmerLauncher
             _nvShaderHeapMb = QueryNvShaderHeapSync();
             RefreshReadiness();
             if (_nvShaderHeapMb.HasValue && _nvShaderHeapMb.Value >= 1024)
-                MessageBox.Show(string.Format("NVIDIA Shader Heap set to {0} MiB for larp.exe.", _nvShaderHeapMb.Value), "AMER", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(string.Format("NVIDIA Shader Heap set to {0} MiB for larp-loren.exe.", _nvShaderHeapMb.Value), "AMER", MessageBoxButtons.OK, MessageBoxIcon.Information);
             else
                 MessageBox.Show("NVIDIA Shader Heap was not updated. Please ensure you accepted the Administrator prompt.", "AMER", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
@@ -3790,6 +3790,24 @@ namespace AmerLauncher
             catch { return "err"; }
         }
 
+        private static void DeleteWarmManifestsInCacheDir(string cacheDir)
+        {
+            if (string.IsNullOrEmpty(cacheDir) || !Directory.Exists(cacheDir)) return;
+            foreach (string parent in new[] { cacheDir, Path.Combine(cacheDir, "pipelines") })
+            {
+                if (!Directory.Exists(parent)) continue;
+                try
+                {
+                    foreach (string blobDir in Directory.GetDirectories(parent, "blobs-windows-*"))
+                    {
+                        string mf = Path.Combine(blobDir, "warm-manifest-v1.bin");
+                        if (File.Exists(mf)) { try { File.Delete(mf); } catch { } }
+                    }
+                }
+                catch { }
+            }
+        }
+
         private void InvalidateWarmManifestIfShaderReplaceChanged(string srDir, string cacheSubDir)
         {
             string cacheDir = Path.Combine(_larpRoot, cacheSubDir);
@@ -3806,7 +3824,7 @@ namespace AmerLauncher
                 string prev = File.ReadAllText(stampPath, Encoding.UTF8).Trim();
                 if (!string.Equals(prev, current, StringComparison.Ordinal))
                 {
-                    AppUpdater.DeleteWarmManifestsInCacheDir(cacheDir);
+                    DeleteWarmManifestsInCacheDir(cacheDir);
                     File.WriteAllText(stampPath, current, new UTF8Encoding(false));
                 }
             }
@@ -3831,7 +3849,7 @@ namespace AmerLauncher
 
         private static bool IsGameProcessRunning()
         {
-            return Process.GetProcessesByName("larp").Length > 0 || Process.GetProcessesByName("larp-legacy").Length > 0;
+            return Process.GetProcessesByName("larp-loren").Length > 0 || Process.GetProcessesByName("larp-loren-legacy").Length > 0;
         }
 
         private void ClearCompiledShaderCache()
@@ -3968,23 +3986,6 @@ namespace AmerLauncher
             return null;
         }
 
-        private void TryAutoImportAppDataSaves()
-        {
-            try
-            {
-                string localSaves = Path.Combine(_larpRoot, @"data\7952987A\saves");
-                if (HasAnyFile(localSaves)) return;
-                string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                if (string.IsNullOrEmpty(appData)) return;
-                string srcSaves = Path.Combine(appData, @"larp\data\7952987A\saves");
-                if (!HasAnyFile(srcSaves)) return;
-                if (string.Equals(Path.GetFullPath(srcSaves).TrimEnd('\\'), Path.GetFullPath(localSaves).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return;
-                CopyDirectory(srcSaves, localSaves);
-                _importedSaveNotice = "Existing saves imported automatically from %LOCALAPPDATA%\\larp\\data.";
-            }
-            catch { }
-        }
-
         private void ImportSavesFromFolder()
         {
             using (FolderBrowserDialog fbd = new FolderBrowserDialog { Description = "Select an existing Larp, VODKA, data, or saves folder" })
@@ -4063,202 +4064,9 @@ namespace AmerLauncher
 
         private void OnCheckUpdateClicked()
         {
-            if (_downloadingRuntimes || _checkingUpdates) return;
-            if (_activeProc != null && !_activeProc.HasExited)
-            {
-                MessageBox.Show("Please close the running game before checking/installing updates.", "AMER", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-            if (_pendingUpdate != null && AppUpdater.IsNewer(_pendingUpdate.TagName, AppVersion))
-            {
-                PromptAndInstallUpdate(_pendingUpdate);
-                return;
-            }
-            CheckForUpdatesAsync(true);
+            try { Process.Start(new ProcessStartInfo("https://github.com/lorem234/amer/actions/workflows/loren.yml") { UseShellExecute = true }); }
+            catch (Exception ex) { MessageBox.Show(ex.Message, "AMER Loren"); }
         }
-
-        private void CheckForUpdatesAsync(bool interactive)
-        {
-            if (_checkingUpdates || _downloadingRuntimes) return;
-            _checkingUpdates = true;
-            if (_btnCheckUpdate != null) _btnCheckUpdate.Text = "Checking...";
-            if (_btnAdvCheckUpdate != null) _btnAdvCheckUpdate.Text = "Checking...";
-            if (_lblAdvUpdateVal != null) _lblAdvUpdateVal.Text = "Checking...";
-
-            Thread t = new Thread(() =>
-            {
-                AppUpdater.ReleaseInfo rel = null;
-                string err = null;
-                try { rel = AppUpdater.FetchLatestRelease(AppVersion); }
-                catch (Exception ex) { err = ex.Message; }
-
-                if (!IsHandleCreated || IsDisposed) return;
-                try
-                {
-                    BeginInvoke(new Action(() =>
-                    {
-                        _checkingUpdates = false;
-                        if (err != null)
-                        {
-                            UpdateCheckUiLabels(null);
-                            if (interactive)
-                            {
-                                DialogResult dr = MessageBox.Show(
-                                    "Could not check GitHub releases:\n" + err + "\n\nOpen the GitHub Releases page in your browser?",
-                                    "AMER — Check Update",
-                                    MessageBoxButtons.YesNo,
-                                    MessageBoxIcon.Warning);
-                                if (dr == DialogResult.Yes) AppUpdater.OpenReleasesPage();
-                            }
-                            return;
-                        }
-
-                        bool newer = rel != null && AppUpdater.IsNewer(rel.TagName, AppVersion);
-                        _pendingUpdate = newer ? rel : null;
-                        UpdateCheckUiLabels(rel);
-                        RefreshReadiness();
-
-                        if (interactive)
-                        {
-                            if (newer)
-                            {
-                                PromptAndInstallUpdate(rel);
-                            }
-                            else
-                            {
-                                string latestLabel = rel != null && !string.IsNullOrEmpty(rel.TagName) ? rel.TagName : ("v" + AppVersion);
-                                MessageBox.Show(
-                                    string.Format("You are up to date.\n\nInstalled: v{0}\nLatest GitHub Release: {1}", AppVersion, latestLabel),
-                                    "AMER — Up to Date",
-                                    MessageBoxButtons.OK,
-                                    MessageBoxIcon.Information);
-                            }
-                        }
-                    }));
-                }
-                catch { _checkingUpdates = false; }
-            }) { IsBackground = true };
-            t.Start();
-        }
-
-        private void UpdateCheckUiLabels(AppUpdater.ReleaseInfo rel)
-        {
-            bool newer = _pendingUpdate != null && AppUpdater.IsNewer(_pendingUpdate.TagName, AppVersion);
-            if (_btnCheckUpdate != null)
-            {
-                _btnCheckUpdate.Text = newer ? ("Update: " + _pendingUpdate.TagName) : "Check Update";
-                _btnCheckUpdate.Primary = newer;
-                _btnCheckUpdate.Invalidate();
-            }
-            if (_btnAdvCheckUpdate != null)
-            {
-                _btnAdvCheckUpdate.Text = newer ? "Update Now" : "Check Update";
-                _btnAdvCheckUpdate.Primary = newer;
-                _btnAdvCheckUpdate.Invalidate();
-            }
-            if (_lblAdvUpdateVal != null)
-            {
-                if (newer) _lblAdvUpdateVal.Text = "New: " + _pendingUpdate.TagName;
-                else if (rel != null && !string.IsNullOrEmpty(rel.TagName)) _lblAdvUpdateVal.Text = "Up to date (" + rel.TagName + ")";
-                else _lblAdvUpdateVal.Text = "v" + AppVersion;
-            }
-        }
-
-        private void PromptAndInstallUpdate(AppUpdater.ReleaseInfo rel)
-        {
-            if (rel == null || _downloadingRuntimes) return;
-            string notes = AppUpdater.SummarizeNotes(rel.Body, 450);
-            string sizeInfo = rel.ZipSize > 0
-                ? string.Format(CultureInfo.InvariantCulture, " ({0:F1} MB)", rel.ZipSize / 1048576.0)
-                : "";
-            bool hasZip = !string.IsNullOrEmpty(rel.ZipUrl);
-
-            if (!hasZip)
-            {
-                DialogResult openDr = MessageBox.Show(
-                    string.Format("AMER {0} is available (installed: v{1}).\n\n{2}\n\nOpen the GitHub release page to download?",
-                        rel.TagName, AppVersion, notes),
-                    "AMER — Update Available",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Information);
-                if (openDr == DialogResult.Yes) AppUpdater.OpenReleaseUrl(rel.HtmlUrl);
-                return;
-            }
-
-            DialogResult dr = MessageBox.Show(
-                string.Format(
-                    "AMER {0}{1} is available (installed: v{2}).\n\n{3}\n\n" +
-                    "Yes = Download, SHA-256 verify & auto-update now (saves & settings preserved)\n" +
-                    "No = Open GitHub release page in browser",
-                    rel.TagName, sizeInfo, AppVersion, notes),
-                "AMER — Update Available",
-                MessageBoxButtons.YesNoCancel,
-                MessageBoxIcon.Question);
-
-            if (dr == DialogResult.No) { AppUpdater.OpenReleaseUrl(rel.HtmlUrl); return; }
-            if (dr != DialogResult.Yes) return;
-
-            StartAppUpdateDownload(rel);
-        }
-
-        private void StartAppUpdateDownload(AppUpdater.ReleaseInfo rel)
-        {
-            if (_downloadingRuntimes || (_activeProc != null && !_activeProc.HasExited)) return;
-            SetDownloadUiState(true, "Downloading AMER " + rel.TagName + "...");
-            Thread t = new Thread(() =>
-            {
-                string err = null;
-                AppUpdater.StagedUpdate staged = null;
-                try
-                {
-                    Action<int, string> report = (pct, msg) =>
-                    {
-                        if (!IsHandleCreated || IsDisposed) return;
-                        try
-                        {
-                            BeginInvoke(new Action(() =>
-                            {
-                                int clamped = Math.Max(0, Math.Min(100, pct));
-                                _progPreload.Value = clamped;
-                                _lblPreloadStat.Text = clamped + "%";
-                                _lblHeroStatus.Text = msg;
-                            }));
-                        }
-                        catch { }
-                    };
-                    staged = AppUpdater.DownloadAndStage(_larpRoot, rel, report);
-                }
-                catch (Exception ex) { err = ex.Message; }
-
-                if (!IsHandleCreated || IsDisposed) return;
-                try
-                {
-                    BeginInvoke(new Action(() =>
-                    {
-                        if (err != null)
-                        {
-                            SetDownloadUiState(false, "");
-                            MessageBox.Show("Update failed:\n" + err, "AMER — Update", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                            return;
-                        }
-                        _lblHeroStatus.Text = "Restarting AMER to finish update...";
-                        try
-                        {
-                            AppUpdater.LaunchSwapperAndRestart(staged);
-                            Application.Exit();
-                        }
-                        catch (Exception ex)
-                        {
-                            SetDownloadUiState(false, "");
-                            MessageBox.Show("Update files were prepared, but launcher restart failed:\n" + ex.Message, "AMER — Update", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        }
-                    }));
-                }
-                catch { }
-            }) { IsBackground = true };
-            t.Start();
-        }
-
         private void StartRuntimeDownload(bool dlssCore, bool dlssFg, bool fsr)
         {
             if (_downloadingRuntimes || (_activeProc != null && !_activeProc.HasExited)) return;
@@ -4527,593 +4335,6 @@ namespace AmerLauncher
         private static void SafeDelete(string path)
         {
             try { if (File.Exists(path)) File.Delete(path); } catch { }
-        }
-    }
-
-    static class AppUpdater
-    {
-        private const string ReleasesApiUrl = "https://api.github.com/repos/MorizBrasco/amer/releases/latest";
-        private const string ReleasesPageUrl = "https://github.com/MorizBrasco/amer/releases";
-
-        public sealed class ReleaseInfo
-        {
-            public string TagName = "";
-            public string HtmlUrl = ReleasesPageUrl;
-            public string Body = "";
-            public string ZipUrl = "";
-            public string ZipName = "";
-            public long ZipSize = 0;
-            public string ShaUrl = "";
-        }
-
-        public sealed class StagedUpdate
-        {
-            public string LarpRoot = "";
-            public string ExePath = "";
-            public string NewExePath = "";
-            public string TempRoot = "";
-        }
-
-        public static void OpenReleasesPage() { OpenReleaseUrl(ReleasesPageUrl); }
-
-        public static void OpenReleaseUrl(string url)
-        {
-            try
-            {
-                string target = string.IsNullOrEmpty(url) ? ReleasesPageUrl : url;
-                if (target.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                    Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
-            }
-            catch { }
-        }
-
-        public static bool IsNewer(string remoteTag, string currentVersion)
-        {
-            Version r, c;
-            if (!TryParseVersion(remoteTag, out r) || !TryParseVersion(currentVersion, out c)) return false;
-            return r > c;
-        }
-
-        public static bool TryParseVersion(string raw, out Version ver)
-        {
-            ver = null;
-            if (string.IsNullOrWhiteSpace(raw)) return false;
-            string s = raw.Trim();
-            if (s.StartsWith("v", StringComparison.OrdinalIgnoreCase)) s = s.Substring(1);
-            int dash = s.IndexOf('-');
-            if (dash >= 0) s = s.Substring(0, dash);
-            string[] parts = s.Split('.');
-            if (parts.Length < 2 || parts.Length > 4) return false;
-            int[] nums = new int[4];
-            for (int i = 0; i < parts.Length; i++)
-            {
-                int n;
-                if (!int.TryParse(parts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out n) || n < 0) return false;
-                nums[i] = n;
-            }
-            ver = new Version(nums[0], nums[1], nums[2], nums[3]);
-            return true;
-        }
-
-        public static string SummarizeNotes(string body, int maxChars)
-        {
-            if (string.IsNullOrWhiteSpace(body)) return "See GitHub release page for details.";
-            StringBuilder sb = new StringBuilder();
-            foreach (string rawLine in body.Replace("\r\n", "\n").Split('\n'))
-            {
-                string line = rawLine.Trim();
-                if (line.Length == 0) continue;
-                if (line.StartsWith("```")) break;
-                if (line.StartsWith("### SHA-256", StringComparison.OrdinalIgnoreCase)) break;
-                line = Regex.Replace(line, @"^#{1,6}\s*", "");
-                line = line.Replace("**", "").Replace("`", "");
-                if (sb.Length + line.Length + 1 > maxChars)
-                {
-                    if (sb.Length == 0) sb.Append(line.Substring(0, Math.Min(line.Length, maxChars)));
-                    sb.Append("\n...");
-                    break;
-                }
-                if (sb.Length > 0) sb.Append('\n');
-                sb.Append(line);
-            }
-            return sb.Length > 0 ? sb.ToString() : "See GitHub release page for details.";
-        }
-
-        public static ReleaseInfo FetchLatestRelease(string currentVersion)
-        {
-            ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ReleasesApiUrl);
-            req.UserAgent = "AMER-Launcher/" + currentVersion;
-            req.Accept = "application/vnd.github+json";
-            req.AllowAutoRedirect = true;
-            req.Timeout = 15000;
-            req.ReadWriteTimeout = 15000;
-
-            string json;
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                json = sr.ReadToEnd();
-
-            Dictionary<string, object> root = MiniJson.Parse(json) as Dictionary<string, object>;
-            if (root == null) throw new InvalidDataException("Invalid JSON response from GitHub.");
-
-            ReleaseInfo info = new ReleaseInfo
-            {
-                TagName = MiniJson.GetStr(root, "tag_name"),
-                HtmlUrl = MiniJson.GetStr(root, "html_url"),
-                Body = MiniJson.GetStr(root, "body")
-            };
-            if (string.IsNullOrEmpty(info.HtmlUrl)) info.HtmlUrl = ReleasesPageUrl;
-
-            List<object> assets = MiniJson.GetList(root, "assets");
-            if (assets != null)
-            {
-                foreach (object o in assets)
-                {
-                    Dictionary<string, object> a = o as Dictionary<string, object>;
-                    if (a == null) continue;
-                    string name = MiniJson.GetStr(a, "name");
-                    string url = MiniJson.GetStr(a, "browser_download_url");
-                    long sz = MiniJson.GetLong(a, "size");
-                    if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(url)) continue;
-
-                    if (name.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
-                    {
-                        info.ShaUrl = url;
-                    }
-                    else if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
-                             (name.IndexOf("Win64", StringComparison.OrdinalIgnoreCase) >= 0 || string.IsNullOrEmpty(info.ZipUrl)))
-                    {
-                        info.ZipName = name;
-                        info.ZipUrl = url;
-                        info.ZipSize = sz;
-                    }
-                }
-            }
-            return info;
-        }
-
-        public static StagedUpdate DownloadAndStage(string larpRoot, ReleaseInfo rel, Action<int, string> report)
-        {
-            if (Process.GetProcessesByName("larp").Length > 0 || Process.GetProcessesByName("larp-legacy").Length > 0)
-                throw new InvalidOperationException("larp.exe is currently running. Please close the game first.");
-
-            ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
-            string tempRoot = Path.Combine(Path.GetTempPath(), "amer-update-" + Guid.NewGuid().ToString("N"));
-            string zipPath = Path.Combine(tempRoot, string.IsNullOrEmpty(rel.ZipName) ? "update.zip" : rel.ZipName);
-            string extractDir = Path.Combine(tempRoot, "extracted");
-            Directory.CreateDirectory(tempRoot);
-
-            try
-            {
-                DownloadFile(rel.ZipUrl, zipPath, (p, detail) =>
-                {
-                    int pct = (int)Math.Round(p * 0.75);
-                    report(pct, "Downloading " + rel.TagName + " " + detail);
-                });
-
-                if (!string.IsNullOrEmpty(rel.ShaUrl))
-                {
-                    report(77, "Verifying SHA-256...");
-                    string shaText = DownloadString(rel.ShaUrl);
-                    string expected = FindShaForAsset(shaText, rel.ZipName);
-                    if (!string.IsNullOrEmpty(expected))
-                    {
-                        string actual = ComputeSha256(zipPath);
-                        if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
-                            throw new InvalidDataException("SHA-256 mismatch on " + rel.ZipName + "\nExpected: " + expected + "\nActual: " + actual);
-                    }
-                }
-
-                report(82, "Extracting update package...");
-                ZipFile.ExtractToDirectory(zipPath, extractDir);
-
-                string bundleRoot = ResolveBundleRoot(extractDir);
-                string newLauncher = Path.Combine(bundleRoot, "AmerLauncher.exe");
-                string newLarpExe = Path.Combine(bundleRoot, @"bin\larp.exe");
-                if (!File.Exists(newLauncher) || !File.Exists(newLarpExe))
-                    throw new InvalidDataException("Downloaded archive is missing AmerLauncher.exe or bin\\larp.exe.");
-
-                report(90, "Installing updated binaries & shaders...");
-                InstallBundlePreservingUserData(bundleRoot, larpRoot);
-
-                string stagedLauncher = Path.Combine(larpRoot, "AmerLauncher.exe.new");
-                File.Copy(newLauncher, stagedLauncher, true);
-
-                report(100, "Ready to restart.");
-                return new StagedUpdate
-                {
-                    LarpRoot = larpRoot,
-                    ExePath = Application.ExecutablePath,
-                    NewExePath = stagedLauncher,
-                    TempRoot = tempRoot
-                };
-            }
-            catch
-            {
-                try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true); } catch { }
-                throw;
-            }
-        }
-
-        public static void LaunchSwapperAndRestart(StagedUpdate staged)
-        {
-            int pid = Process.GetCurrentProcess().Id;
-            string ps = string.Format(
-                "$ErrorActionPreference='SilentlyContinue'\r\n" +
-                "try {{ Wait-Process -Id {0} -Timeout 15 }} catch {{}}\r\n" +
-                "Start-Sleep -Milliseconds 300\r\n" +
-                "$exe = '{1}'\r\n" +
-                "$new = '{2}'\r\n" +
-                "$bak = $exe + '.bak'\r\n" +
-                "for ($i = 0; $i -lt 25; $i++) {{\r\n" +
-                "  try {{\r\n" +
-                "    if (Test-Path -LiteralPath $exe) {{ Copy-Item -LiteralPath $exe -Destination $bak -Force }}\r\n" +
-                "    Move-Item -LiteralPath $new -Destination $exe -Force\r\n" +
-                "    break\r\n" +
-                "  }} catch {{ Start-Sleep -Milliseconds 250 }}\r\n" +
-                "}}\r\n" +
-                "Remove-Item -LiteralPath '{3}' -Recurse -Force\r\n" +
-                "if (Test-Path -LiteralPath $exe) {{ Start-Process -FilePath $exe -WorkingDirectory '{4}' }}\r\n",
-                pid,
-                EscapePsSingle(staged.ExePath),
-                EscapePsSingle(staged.NewExePath),
-                EscapePsSingle(staged.TempRoot),
-                EscapePsSingle(staged.LarpRoot));
-
-            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(ps));
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = "powershell.exe",
-                Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + encoded,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            });
-        }
-
-        private static string EscapePsSingle(string s) { return (s ?? "").Replace("'", "''"); }
-
-        private static string ResolveBundleRoot(string extractDir)
-        {
-            if (File.Exists(Path.Combine(extractDir, "AmerLauncher.exe"))) return extractDir;
-            foreach (string sub in Directory.GetDirectories(extractDir))
-            {
-                if (File.Exists(Path.Combine(sub, "AmerLauncher.exe"))) return sub;
-            }
-            return extractDir;
-        }
-
-        private static void InstallBundlePreservingUserData(string bundleRoot, string larpRoot)
-        {
-            // Backup current bin\larp.exe once before replacing
-            string dstLarp = Path.Combine(larpRoot, @"bin\larp.exe");
-            if (File.Exists(dstLarp))
-            {
-                try { File.Copy(dstLarp, dstLarp + ".before-update.bak", true); } catch { }
-            }
-
-            // Replace validated .dxil + .views/.interface shader-replace set cleanly (never touch shader-replace-disabled)
-            foreach (string srRel in new[] { @"bin\shader-replace", @"bin\legacy\shader-replace" })
-            {
-                string srcShaders = Path.Combine(bundleRoot, srRel);
-                if (!Directory.Exists(srcShaders)) continue;
-                string dstShaders = Path.Combine(larpRoot, srRel);
-                Directory.CreateDirectory(dstShaders);
-                string[] exts = new[] { "*.dxil", "*.views", "*.interface" };
-                foreach (string ext in exts)
-                {
-                    foreach (string oldFile in Directory.GetFiles(dstShaders, ext))
-                    {
-                        try { File.Delete(oldFile); } catch { }
-                    }
-                    foreach (string srcFile in Directory.GetFiles(srcShaders, ext))
-                    {
-                        File.Copy(srcFile, Path.Combine(dstShaders, Path.GetFileName(srcFile)), true);
-                    }
-                }
-                string srcHeap = Path.Combine(srcShaders, "heap-2097152");
-                if (Directory.Exists(srcHeap))
-                {
-                    string dstHeap = Path.Combine(dstShaders, "heap-2097152");
-                    Directory.CreateDirectory(dstHeap);
-                    foreach (string oldFile in Directory.GetFiles(dstHeap, "*.dxil"))
-                    {
-                        try { File.Delete(oldFile); } catch { }
-                    }
-                    foreach (string srcFile in Directory.GetFiles(srcHeap, "*.dxil"))
-                    {
-                        File.Copy(srcFile, Path.Combine(dstHeap, Path.GetFileName(srcFile)), true);
-                    }
-                }
-            }
-
-            CopyFilteredFiles(bundleRoot, bundleRoot, larpRoot);
-            DeleteWarmManifests(larpRoot);
-            try
-            {
-                foreach (string relStamp in new[] { @"cache\shader-replace.stamp", @"cache\legacy\shader-replace.stamp" })
-                {
-                    string stampPath = Path.Combine(larpRoot, relStamp);
-                    if (File.Exists(stampPath)) File.Delete(stampPath);
-                }
-            }
-            catch { }
-        }
-
-        public static void DeleteWarmManifests(string larpRoot)
-        {
-            DeleteWarmManifestsInCacheDir(Path.Combine(larpRoot, "cache"));
-            DeleteWarmManifestsInCacheDir(Path.Combine(larpRoot, @"cache\legacy"));
-        }
-
-        public static void DeleteWarmManifestsInCacheDir(string cacheDir)
-        {
-            if (string.IsNullOrEmpty(cacheDir) || !Directory.Exists(cacheDir)) return;
-            foreach (string parent in new[] { cacheDir, Path.Combine(cacheDir, "pipelines") })
-            {
-                if (!Directory.Exists(parent)) continue;
-                try
-                {
-                    foreach (string blobDir in Directory.GetDirectories(parent, "blobs-windows-*"))
-                    {
-                        string mf = Path.Combine(blobDir, "warm-manifest-v1.bin");
-                        if (File.Exists(mf)) { try { File.Delete(mf); } catch { } }
-                    }
-                }
-                catch { }
-            }
-        }
-
-        private static void CopyFilteredFiles(string root, string currentDir, string larpRoot)
-        {
-            foreach (string file in Directory.GetFiles(currentDir))
-            {
-                string rel = GetRelativePath(root, file);
-                if (IsProtectedOrHandledRelPath(rel)) continue;
-                string dst = Path.Combine(larpRoot, rel);
-                string dstDir = Path.GetDirectoryName(dst);
-                if (!string.IsNullOrEmpty(dstDir)) Directory.CreateDirectory(dstDir);
-                File.Copy(file, dst, true);
-            }
-            foreach (string dir in Directory.GetDirectories(currentDir))
-            {
-                string rel = GetRelativePath(root, dir);
-                if (IsProtectedOrHandledRelPath(rel + @"\")) continue;
-                CopyFilteredFiles(root, dir, larpRoot);
-            }
-        }
-
-        private static bool IsProtectedOrHandledRelPath(string rel)
-        {
-            string norm = rel.Replace('/', '\\').TrimStart('\\');
-            if (norm.Equals("AmerLauncher.exe", StringComparison.OrdinalIgnoreCase)) return true;
-            if (norm.StartsWith(@"bin\shader-replace\", StringComparison.OrdinalIgnoreCase) || norm.Equals(@"bin\shader-replace", StringComparison.OrdinalIgnoreCase)) return true;
-            if (norm.StartsWith(@"bin\legacy\shader-replace\", StringComparison.OrdinalIgnoreCase) || norm.Equals(@"bin\legacy\shader-replace", StringComparison.OrdinalIgnoreCase)) return true;
-            if (norm.Equals(@"bin\legacy\d3d12.dll", StringComparison.OrdinalIgnoreCase)) return true;
-            if (norm.StartsWith(@"data\", StringComparison.OrdinalIgnoreCase) || norm.Equals("data", StringComparison.OrdinalIgnoreCase)) return true;
-            if (norm.StartsWith(@"logs\", StringComparison.OrdinalIgnoreCase) || norm.Equals("logs", StringComparison.OrdinalIgnoreCase)) return true;
-            if (norm.StartsWith(@"mods\", StringComparison.OrdinalIgnoreCase) || norm.Equals("mods", StringComparison.OrdinalIgnoreCase)) return true;
-            if (norm.StartsWith(@"cache\", StringComparison.OrdinalIgnoreCase) || norm.Equals("cache", StringComparison.OrdinalIgnoreCase)) return true;
-            if (norm.StartsWith(@"bin\dlss\", StringComparison.OrdinalIgnoreCase) || norm.StartsWith(@"bin\fsr\", StringComparison.OrdinalIgnoreCase) || norm.StartsWith(@"bin\streamline\", StringComparison.OrdinalIgnoreCase)) return true;
-            if (norm.EndsWith(".ini", StringComparison.OrdinalIgnoreCase) || norm.EndsWith(".bak", StringComparison.OrdinalIgnoreCase) || norm.Equals("game-dir.txt", StringComparison.OrdinalIgnoreCase)) return true;
-            return false;
-        }
-
-        private static string GetRelativePath(string baseDir, string fullPath)
-        {
-            string b = baseDir.TrimEnd('\\') + "\\";
-            return fullPath.StartsWith(b, StringComparison.OrdinalIgnoreCase) ? fullPath.Substring(b.Length) : Path.GetFileName(fullPath);
-        }
-
-        private static string FindShaForAsset(string shaSumsText, string fileName)
-        {
-            if (string.IsNullOrEmpty(shaSumsText) || string.IsNullOrEmpty(fileName)) return "";
-            foreach (string raw in shaSumsText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-            {
-                Match m = Regex.Match(raw.Trim(), @"^([0-9A-Fa-f]{64})\s+\*?(.+)$");
-                if (!m.Success) continue;
-                string name = Path.GetFileName(m.Groups[2].Value.Trim());
-                if (string.Equals(name, fileName, StringComparison.OrdinalIgnoreCase))
-                    return m.Groups[1].Value;
-            }
-            return "";
-        }
-
-        private static string DownloadString(string url)
-        {
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-            req.UserAgent = "AMER-Launcher/1.0";
-            req.AllowAutoRedirect = true;
-            req.Timeout = 15000;
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                return sr.ReadToEnd();
-        }
-
-        private static void DownloadFile(string url, string destPath, Action<int, string> onProgress)
-        {
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-            req.UserAgent = "AMER-Launcher/1.0";
-            req.AllowAutoRedirect = true;
-            req.Timeout = 30000;
-            req.ReadWriteTimeout = 30000;
-
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-            using (Stream input = resp.GetResponseStream())
-            using (FileStream output = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
-            {
-                long total = resp.ContentLength;
-                byte[] buf = new byte[65536];
-                long received = 0;
-                int lastPct = -1;
-                long lastTick = 0;
-                int read;
-                while ((read = input.Read(buf, 0, buf.Length)) > 0)
-                {
-                    output.Write(buf, 0, read);
-                    received += read;
-                    long now = Environment.TickCount;
-                    int pct = total > 0 ? (int)Math.Min(99, (received * 100L) / total) : 50;
-                    if (pct != lastPct || (now - lastTick) >= 150)
-                    {
-                        lastPct = pct;
-                        lastTick = now;
-                        string detail = total > 0
-                            ? string.Format(CultureInfo.InvariantCulture, "({0:F1} / {1:F1} MB)", received / 1048576.0, total / 1048576.0)
-                            : string.Format(CultureInfo.InvariantCulture, "({0:F1} MB)", received / 1048576.0);
-                        onProgress(pct, detail);
-                    }
-                }
-            }
-        }
-
-        private static string ComputeSha256(string path)
-        {
-            using (SHA256 sha = SHA256.Create())
-            using (FileStream fs = File.OpenRead(path))
-                return BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "");
-        }
-    }
-
-    static class MiniJson
-    {
-        public static object Parse(string json)
-        {
-            if (string.IsNullOrEmpty(json)) return null;
-            int idx = 0;
-            return ParseValue(json, ref idx);
-        }
-
-        public static string GetStr(Dictionary<string, object> obj, string key)
-        {
-            object v;
-            return obj != null && obj.TryGetValue(key, out v) && v != null ? v.ToString() : "";
-        }
-
-        public static long GetLong(Dictionary<string, object> obj, string key)
-        {
-            object v;
-            if (obj == null || !obj.TryGetValue(key, out v) || v == null) return 0;
-            if (v is long) return (long)v;
-            if (v is double) return (long)(double)v;
-            long n;
-            return long.TryParse(v.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out n) ? n : 0;
-        }
-
-        public static List<object> GetList(Dictionary<string, object> obj, string key)
-        {
-            object v;
-            return obj != null && obj.TryGetValue(key, out v) ? v as List<object> : null;
-        }
-
-        private static void SkipWs(string s, ref int i)
-        {
-            while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
-        }
-
-        private static object ParseValue(string s, ref int i)
-        {
-            SkipWs(s, ref i);
-            if (i >= s.Length) return null;
-            char c = s[i];
-            if (c == '{') return ParseObject(s, ref i);
-            if (c == '[') return ParseArray(s, ref i);
-            if (c == '"') return ParseString(s, ref i);
-            if (c == 't' && i + 4 <= s.Length && s.Substring(i, 4) == "true") { i += 4; return true; }
-            if (c == 'f' && i + 5 <= s.Length && s.Substring(i, 5) == "false") { i += 5; return false; }
-            if (c == 'n' && i + 4 <= s.Length && s.Substring(i, 4) == "null") { i += 4; return null; }
-            return ParseNumber(s, ref i);
-        }
-
-        private static Dictionary<string, object> ParseObject(string s, ref int i)
-        {
-            Dictionary<string, object> map = new Dictionary<string, object>(StringComparer.Ordinal);
-            i++; // '{'
-            while (true)
-            {
-                SkipWs(s, ref i);
-                if (i >= s.Length) break;
-                if (s[i] == '}') { i++; break; }
-                string key = ParseString(s, ref i);
-                SkipWs(s, ref i);
-                if (i < s.Length && s[i] == ':') i++;
-                map[key] = ParseValue(s, ref i);
-                SkipWs(s, ref i);
-                if (i < s.Length && s[i] == ',') i++;
-            }
-            return map;
-        }
-
-        private static List<object> ParseArray(string s, ref int i)
-        {
-            List<object> list = new List<object>();
-            i++; // '['
-            while (true)
-            {
-                SkipWs(s, ref i);
-                if (i >= s.Length) break;
-                if (s[i] == ']') { i++; break; }
-                list.Add(ParseValue(s, ref i));
-                SkipWs(s, ref i);
-                if (i < s.Length && s[i] == ',') i++;
-            }
-            return list;
-        }
-
-        private static string ParseString(string s, ref int i)
-        {
-            StringBuilder sb = new StringBuilder();
-            i++; // '"'
-            while (i < s.Length)
-            {
-                char c = s[i++];
-                if (c == '"') break;
-                if (c == '\\' && i < s.Length)
-                {
-                    char e = s[i++];
-                    if (e == '"' || e == '\\' || e == '/') sb.Append(e);
-                    else if (e == 'b') sb.Append('\b');
-                    else if (e == 'f') sb.Append('\f');
-                    else if (e == 'n') sb.Append('\n');
-                    else if (e == 'r') sb.Append('\r');
-                    else if (e == 't') sb.Append('\t');
-                    else if (e == 'u' && i + 4 <= s.Length)
-                    {
-                        int code;
-                        if (int.TryParse(s.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
-                            sb.Append((char)code);
-                        i += 4;
-                    }
-                }
-                else sb.Append(c);
-            }
-            return sb.ToString();
-        }
-
-        private static object ParseNumber(string s, ref int i)
-        {
-            int start = i;
-            bool isFloat = false;
-            while (i < s.Length)
-            {
-                char c = s[i];
-                if (c == '.' || c == 'e' || c == 'E') isFloat = true;
-                if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') i++;
-                else break;
-            }
-            string raw = s.Substring(start, i - start);
-            if (isFloat)
-            {
-                double d;
-                if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) return d;
-            }
-            else
-            {
-                long l;
-                if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out l)) return l;
-            }
-            return 0L;
         }
     }
 }

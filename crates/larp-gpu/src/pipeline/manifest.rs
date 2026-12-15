@@ -50,7 +50,8 @@ const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 75] = [
+const RUNTIME_ONLY: [&str; 76] = [
+    "LARP_WEATHER_FIX",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -142,7 +143,8 @@ const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_AU
 /// with its own rules). Not
 /// `LARP_SHADER_REPLACE`, whose replacements a description is made from, nor
 /// `LARP_GAME_DIR`, the title itself.
-const PLACES: [&str; 11] = [
+const PLACES: [&str; 12] = [
+    "LARP_PIPELINE_CACHE_DIR",
     "LARP_DATA_DIR",
     "LARP_CACHE_DIR",
     "LARP_CAPTURE",
@@ -732,6 +734,8 @@ mod tests {
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for (key, value) in [
             ("LARP_TRACY_FINE", "1"),
+            ("LARP_WEATHER_FIX", "0"),
+            ("LARP_PIPELINE_CACHE_DIR", "cache/pipelines"),
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_TIER_A_TUNE", "1"),
             ("LARP_FORCE_AF", "16"),
