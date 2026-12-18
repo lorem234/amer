@@ -1,4 +1,4 @@
-//! Keep a sampled digital KB/M tap visible to one current-reading request
+//! Keep a sampled digital tap visible to one current-reading request
 //! for this pad. With an 8 ms poll, a short press and release can both
 //! precede the next title frame. Never replay taps on a later device or
 //! after a long stall; analog stick motion follows its own rules.
@@ -16,6 +16,11 @@ fn bits(p: PadState) -> u16 {
 }
 
 impl Taps {
+    pub(super) fn actions(&mut self, pad: PadState, active: bool, now: u64) -> PadState {
+        let buttons = pad.buttons & (super::UP | super::MENU | super::VIEW | super::Y);
+        self.poll(PadState { buttons, ..Default::default() }, active, now)
+    }
+
     pub(super) fn poll(&mut self, mut keys: PadState, active: bool, now: u64) -> PadState {
         if !active {
             self.previous = 0;
@@ -49,6 +54,26 @@ impl Taps {
 mod tests {
     use super::*;
     use crate::modules::gameinput::A;
+
+    #[test]
+    fn xbox_actions_bridge_one_slow_frame_but_not_a_stall_or_disconnect() {
+        use crate::modules::gameinput::{MENU, UP, VIEW, Y};
+        let mut taps = Taps::default();
+        let rest = PadState::default();
+        for button in [UP, MENU, VIEW, Y] {
+            let pad = PadState { buttons: button | A, right_trigger: 0.75, left_x: 0.5, ..rest };
+            taps.actions(pad, true, 1);
+            let held = taps.actions(rest, true, 60_000);
+            assert_eq!(held, PadState { buttons: button, ..rest });
+            taps.read(held);
+            assert_eq!(taps.actions(rest, true, 64_000), rest);
+            taps.actions(pad, true, 70_000);
+            assert_eq!(taps.actions(rest, true, 180_000), rest);
+            taps.actions(pad, true, 190_000);
+            assert_eq!(taps.actions(rest, false, 200_000), rest);
+            assert_eq!(taps.actions(rest, true, 210_000), rest);
+        }
+    }
 
     #[test]
     fn a_16ms_press_reaches_a_30fps_reader_once_on_its_own_device() {

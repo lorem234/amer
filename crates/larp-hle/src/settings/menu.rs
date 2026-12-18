@@ -180,6 +180,31 @@ pub(super) struct Menu {
     pub(super) look: super::look::Place,
 }
 
+impl Menu {
+    pub(super) fn seed_launcher(&mut self, path: &std::path::Path) {
+        let mut kept = super::menu_values(path);
+        for (key, var) in [("prompts", "LARP_PROMPTS"), ("display_mode", "LARP_DISPLAY_MODE")] {
+            if let Ok(value) = std::env::var(var) {
+                kept.insert(key.into(), value);
+            }
+        }
+        // The launcher passes these on the command line even for normal Play.
+        let mut args = std::env::args_os();
+        while let Some(arg) = args.next() {
+            let key = match arg.to_str() {
+                Some("--console") => "console",
+                Some("--stream-budget") => "stream_budget",
+                Some("--") => break,
+                _ => continue,
+            };
+            if let Some(v) = args.next().and_then(|v| v.into_string().ok()) {
+                kept.insert(key.into(), v);
+            }
+        }
+        self.values = Some(kept);
+    }
+}
+
 /// The menu's own file as it stands: read once, then as changed.
 fn values(s: &State) -> std::collections::BTreeMap<String, String> {
     s.menu.values.clone().unwrap_or_else(|| super::menu_values(&s.path))
@@ -195,6 +220,7 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
 
 /// A value of the menu's own file set (`None`: taken out) and the file written.
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+    super::launcher::record(key, to.unwrap_or("default"));
     let mut v = values(s);
     match to {
         Some(to) => v.insert(key.to_owned(), to.to_owned()),
@@ -223,7 +249,7 @@ pub(super) fn series_s(s: &State) -> bool {
 
 /// Whether the command line fixed the console.
 pub(super) fn console_fixed() -> bool {
-    super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
+    !super::launcher::enabled() && super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The see-through choices of the new look's background, in percent.
@@ -878,6 +904,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
+    super::launcher::record(def.key, text);
     s.file.set(def.key, text, def.page);
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),

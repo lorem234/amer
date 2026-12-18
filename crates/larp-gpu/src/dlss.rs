@@ -59,7 +59,10 @@ use crate::object::This;
 /// `LARP_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| wanted_for(std::env::var("LARP_UPSCALER").ok().as_deref()))
+    // Normal launcher Play may switch from the title's own upscaler in
+    // F10. Keep the reset hook available even when starting with it off.
+    *ON.get_or_init(|| matches!(std::env::var("LARP_LAUNCHER_F10").as_deref(), Ok("1" | "managed"))
+        || wanted_for(std::env::var("LARP_UPSCALER").ok().as_deref()))
 }
 
 /// [`wanted`] for the variable's value: every value but `off` or `0`, the

@@ -544,6 +544,12 @@ fn should_reset_overrides_run(on_mission: u8, active_presets: u32) -> bool {
     !is_mission_or_preset_active(on_mission, active_presets)
 }
 
+// An override can outlive its force/freeze flags. Only clear it on an
+// explicit reset after the scripted blend and its release have ended.
+fn stale_override(idx: i32, cycle: u32, over: i32, pending: u8, prev: i32, next: i32) -> bool {
+    idx >= 0 && cycle < 4 && over == -1 && pending == 0 && !(prev >= 0 && next >= 0)
+}
+
 /// Whether Fix 6 may switch the active weather cycle/subseason to `story_min_rank`.
 /// Skips special non-seasonal cycle sets (`cur_ci >= 4`), explicit weather overrides,
 /// missions, atmosphere presets, and active locks/transitions.
@@ -876,6 +882,17 @@ extern "system" fn hook_reset_weather_overrides(ctx: usize) -> i64 {
         if should_reset_overrides_run(on_mission, active_presets) {
             let force = get::<i32>(t.g(g.force_type_idx));
             let over = get::<i32>(t.g(g.over_type_idx));
+            let idx = get::<i32>(t.g(g.override_type_idx));
+            if stale_override(
+                idx, get::<u32>(t.g(g.active_cycle_idx)), over,
+                get::<u8>(t.g(g.release_pending)), get::<i32>(t.g(g.script_trans_prev)),
+                get::<i32>(t.g(g.script_trans_next)),
+            ) {
+                put::<i32>(t.g(g.override_type_idx), -1);
+                put::<i32>(t.g(g.hold_until_epoch_sec), 0);
+                PENDING_SEASON_SYNC.store(true, Ordering::Release);
+                tracing::info!(idx, "weather: cleared residual override and hold on free-roam reset");
+            }
             let freeze = get::<u8>(t.g(g.freeze_weather));
             let pers_after = get::<u8>(t.g(g.persist_after_over));
             if force >= 0 || freeze != 0 || (over != -1 && pers_after == 1) {
@@ -1164,8 +1181,9 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
     EXPLICIT_OVER_CLEAR.store(-1, Ordering::Release);
     if let Ok(mut wd) = watchdog().lock() {
-        wd.lock_accum_sec = 0.0;
-        wd.mission_ended_at = None;
+        // A save load can replace the whole weather state. A previous
+        // mission's grace period must not release weather in the new save.
+        *wd = WatchdogState::default();
     }
     ret
 }
@@ -1630,7 +1648,7 @@ mod tests {
         POST_MISSION_GRACE_SEC, POST_SAVE_GRACE_SEC, RuntimeSeasonMap, install_all_atomic,
         overtime_will_complete, parse_enabled, should_fallback_unmapped_handoff,
         should_preserve_overtime_as_persist, should_reset_overrides_run, should_sync_season,
-        watchdog_policy,
+        stale_override, watchdog_policy,
     };
 
     /// Weather fixes default ON when unset; explicit 0/off/false/no disables them.
@@ -1844,6 +1862,16 @@ mod tests {
         assert!(should_reset_overrides_run(0, 0));
         assert!(!should_reset_overrides_run(1, 0));
         assert!(!should_reset_overrides_run(0, 1));
+    }
+
+    #[test]
+    fn explicit_reset_respects_active_weather_transitions() {
+        assert!(stale_override(7, 1, -1, 0, -1, -1));
+        assert!(!stale_override(-1, 1, -1, 0, -1, -1));
+        assert!(!stale_override(7, 4, -1, 0, -1, -1));
+        assert!(!stale_override(7, 1, 2, 0, -1, -1));
+        assert!(!stale_override(7, 1, -1, 1, -1, -1));
+        assert!(!stale_override(7, 1, -1, 0, 2, 3));
     }
 
     /// Season sync (Fix 6) skips special non-seasonal cycle sets (`cur_ci >= 4`) and

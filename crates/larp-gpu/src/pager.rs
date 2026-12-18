@@ -56,7 +56,8 @@
 //! (`g_xmem_pager_lock`, through the title's lock functions): a block adds
 //! its chunk's size rounded to 64 KiB at the map's success, a new small
 //! page adds 64 KiB, a small page emptied takes it back. A map whose
-//! estimate does not fit under `g_mem_stream_pool_budget` is refused and
+//! estimate does not fit under `g_mem_stream_pool_budget` is refused (except
+//! a small chunk that can reuse an already charged page) and
 //! sets `g_mem_stream_starved`; a new small page is refused when the
 //! counter stands at the budget. The peak is kept. This module keeps its
 //! own count from what it holds, for the frame line beside the title's.
@@ -210,7 +211,16 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if third == 0 {
         return 0;
     }
-    third.max(AUTO_FLOOR)
+    // A 6 GiB laptop running 1080p with frame generation can spend minutes
+    // pinned at 2880 MiB with thousands of retries per second. Keep a little
+    // more of the system-memory arena available across scene transitions.
+    // This does not change the GPU residency limit or a manual stream budget.
+    let floor = if (5888 << 20..=6656 << 20).contains(&physical) && process_budget >= 5 << 30 {
+        3072 << 20
+    } else {
+        AUTO_FLOOR
+    };
+    third.max(floor)
 }
 
 /// The least pool budget [`auto_stream_budget`] lowers the title's to
@@ -752,21 +762,22 @@ impl State {
         self.index(page, s, true);
     }
 
-    /// `n` slots (1 to 16) in a small page of the class, from an existing
-    /// page if one has them; a new page adds 64 KiB to the title's count,
-    /// unless that would spend the space reserved for this map's blocks.
+    fn reuse_slots(&mut self, n: u32, gpu: bool) -> Option<usize> {
+        if n > 15 { return None; }
+        let page = (n as usize..=16)
+            .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
+            .min()?;
+        let mut s = self.small[&page];
+        let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
+        s.used |= (((1u32 << n) - 1) as u16) << slot;
+        self.set_small(page, s);
+        Some(self.address(page) + slot as usize * SLOT)
+    }
+
+    /// Reuse existing slots before charging a new page to the pool.
     fn slots(&mut self, t: &Locked, n: u32, gpu: bool, blocks: u64) -> Option<usize> {
-        if n <= 15 {
-            let found = (n as usize..=16)
-                .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
-                .min();
-            if let Some(page) = found {
-                let mut s = self.small[&page];
-                let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
-                s.used |= (((1u32 << n) - 1) as u16) << slot;
-                self.set_small(page, s);
-                return Some(self.address(page) + slot as usize * SLOT);
-            }
+        if let Some(at) = self.reuse_slots(n, gpu) {
+            return Some(at);
         }
         let asked = u64::from(n) * SLOT as u64;
         // Existing slots above cost no new page. The initial estimate
@@ -1152,7 +1163,11 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     let total = blocks.saturating_add(round64k(u64::from(slots)));
-    if total > t.budget().saturating_sub(t.used()) {
+    // For a single sub-page resource the estimate rounds up to a full
+    // page even when a live page has free slots. Let slots() try reuse;
+    // its page_fits check still forbids a new page at the ceiling.
+    let can_reuse = count == 1 && blocks == 0 && slots < PAGE as u32;
+    if !can_reuse && total > t.budget().saturating_sub(t.used()) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         drop(t);
@@ -1465,7 +1480,10 @@ fn elastic_next(budget: u64, base: u64, most: u64, used: u64, refused: u64, calm
     if refused > 0 && card + ELASTIC_STEP <= target && budget < most {
         return (budget + ELASTIC_STEP).min(most);
     }
-    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
+    // Do not take the room back on the first quiet frame after a refusal
+    // while the card is just inside its 128 MiB safety margin.
+    let pressure = card > target && (calm >= 90 || card.saturating_sub(target) >= 128 << 20);
+    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || pressure) {
         // Never under the pool's use, rounded up to a step.
         let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
@@ -1794,8 +1812,11 @@ mod tests {
         assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, ELASTIC_CALM, 4000 * MB, target), raised - ELASTIC_STEP);
         // Never under the pool's use (rounded up to a step).
         assert_eq!(elastic_next(raised, base, most, 2990 * MB, 0, ELASTIC_CALM, 4000 * MB, target), raised);
-        // The card past its target lowers it without the calm, still not under the use.
-        assert_eq!(elastic_next(raised, base, most, 2500 * MB, 0, 1, 5000 * MB, target), raised - ELASTIC_STEP);
+        // Brief pressure after a refusal holds the room. Sustained or severe
+        // pressure still shrinks it, never below live pages.
+        assert_eq!(elastic_next(raised, base, most, 2500 * MB, 0, 1, 5000 * MB, target), raised);
+        assert_eq!(elastic_next(raised, base, most, 2500 * MB, 0, 90, 5000 * MB, target), raised - ELASTIC_STEP);
+        assert_eq!(elastic_next(raised, base, most, 2500 * MB, 0, 1, 5152 * MB, target), raised - ELASTIC_STEP);
         // Not calm yet and the card with room: it stays.
         assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, target), raised);
         // At the lowered budget nothing goes lower.
@@ -1816,7 +1837,8 @@ mod tests {
         // budget under it still stands.
         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), AUTO_FLOOR);
         assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_FLOOR);
-        assert_eq!(auto_stream_budget(0, 5226 * MIB, 6 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, 5152 * MIB, 6 << 30), 3072 * MIB);
+        assert_eq!(auto_stream_budget(0, 4608 * MIB, 6 << 30), AUTO_FLOOR);
         assert_eq!(auto_stream_budget(1500 * MIB, 5226 * MIB, 6 << 30), 1500 * MIB);
         assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
         // A larger adapter whose process budget currently sits below the
@@ -1981,6 +2003,17 @@ mod tests {
         assert!(r.held());
         assert!(r.note(t0 + REFUSALS_EVERY, Refused::default()).is_some());
         assert!(!r.held());
+    }
+
+    #[test]
+    fn small_stream_reuses_paid_slots_without_mixing_classes_or_charging_pages() {
+        let mut st = State::new(0x10000, 4);
+        st.set_small(1, Small { gpu: false, used: 0x00ff });
+        assert_eq!(st.reuse_slots(8, true), None);
+        assert_eq!(st.reuse_slots(9, false), None);
+        assert_eq!(st.reuse_slots(8, false), Some(st.address(1) + 8 * SLOT));
+        assert_eq!(st.reuse_slots(1, false), None);
+        assert_eq!(st.counted, 0);
     }
 
     #[test]

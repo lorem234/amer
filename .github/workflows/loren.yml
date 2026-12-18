@@ -39,13 +39,13 @@ jobs:
         run: |
           cargo test --locked -p larp --bin larp -- weather::tests::
       - name: Test controller-only mode and cursor scope
-        run: cargo test --locked -p larp-hle --lib -- idle_or_disconnected_pads gamepad_cursor_hides_only_over_foreground_client_area pad_blocks_game_input
+        run: cargo test --locked -p larp-hle --lib -- idle_or_disconnected_pads gamepad_cursor_hides_only_over_foreground_client_area pad_blocks_game_input launcher_f10 xbox_dropout xbox_actions menu_poll_state_boundary
       - name: Test command list scheduling, pacing, render barriers and caches
         run: |
           cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests:: frame::tests:: texture_at_cache_tests:: sendprep::tests:: thin::adapt::tests:: thin::priority_tests::
       - name: Test VRAM accounting, upload lookups and texture streaming
         run: |
-          cargo test --locked -p larp-gpu --lib -- memory_budget::tests:: upload_index::tests:: keptagain::tests:: elastic_cap_preserves_6gb_and_protects_8gb_headroom meeting_keeps_the_predecessor_rule_and_key_order
+          cargo test --locked -p larp-gpu --lib -- memory_budget::tests:: upload_index::tests:: keptagain::tests:: elastic_cap_preserves_6gb_and_protects_8gb_headroom meeting_keeps_the_predecessor_rule_and_key_order small_stream_ auto_stream_budget the_elastic_budget elastic_rescale wanted_tests
 
   windows:
     runs-on: windows-2025
@@ -78,6 +78,14 @@ jobs:
         run: |
           $assembly = [Reflection.Assembly]::LoadFrom("$pwd/dist/AmerLoren.exe")
           $type = $assembly.GetType('AmerLauncher.LauncherForm', $true)
+          $normal = [Collections.Generic.Dictionary[string,string]]::new()
+          $normal['LARP_FRAME_GENERATION'] = '2x'
+          $normal['LARP_UPSCALER'] = 'dlss'
+          $schedule = $type.GetMethod('ApplyScheduling', [Reflection.BindingFlags]'NonPublic, Static')
+          $schedule.Invoke($null, [object[]]@($normal,12,'Intel64 GenuineIntel'))
+          if ($normal['LARP_CORES'] -ne 'free' -or $normal['LARP_THIN_THREADS'] -ne '4' -or
+              $normal['LARP_FRAME_GENERATION'] -ne '2x' -or $normal['LARP_UPSCALER'] -ne 'dlss' -or
+              $normal['LARP_SEND_AS_PREPARED'] -ne '1') { throw 'Normal Play changed graphics or missed CPU scheduling' }
           $method = $type.GetMethod('ApplySeriesS30', [Reflection.BindingFlags]'NonPublic, Static')
           $vars = [Collections.Generic.Dictionary[string,string]]::new()
           $vars['LARP_DATA_DIR'] = 'isolated'

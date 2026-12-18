@@ -174,7 +174,9 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "stream_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
+        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("2048", "2048 MB"), ("2560", "2560 MB"),
+                  ("3000", "3000 MB"), ("3072", "3072 MB"), ("3584", "3584 MB"), ("4000", "4000 MB"),
+                  ("4096", "4096 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
         first: Some("--stream-budget"),
     },
     Start {
@@ -282,6 +284,9 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
 
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
+    if super::launcher::enabled() && STARTS[i].key == "controls" && menu::value(s, "prompts").as_deref() == Some("xbox") {
+        return STARTS[i].values.iter().position(|(v, _)| *v == "pad").unwrap_or(0);
+    }
     if STARTS[i].key == "graphics_preset" {
         return usize::from(performance_backup_available(s));
     }
@@ -305,6 +310,9 @@ fn default_of(o: &Start) -> usize {
 
 /// Whether what goes first (the environment, the command line) fixes the option.
 pub(super) fn fixed(i: usize) -> bool {
+    if super::launcher::enabled() && matches!(STARTS[i].key, "display_mode" | "stream_budget" | "prompts" | "controls") {
+        return false;
+    }
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
         Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
@@ -324,6 +332,14 @@ pub fn set_by_menu(var: &'static str) {
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     let value = o.values[to].0;
+    if super::launcher::enabled() {
+        if o.key == "controls" && value != "pad" && menu::value(s, "prompts").as_deref() == Some("xbox") {
+            menu::set_value(s, "prompts", None);
+        } else if o.key == "prompts" && (value == "xbox" || menu::value(s, "prompts").as_deref() == Some("xbox")) {
+            // Xbox supplies pad mode itself, so switching away can restore mixed input.
+            menu::set_value(s, "controls", None);
+        }
+    }
     if o.key == "panel_shown" {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
         larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(to as u32));
@@ -494,6 +510,12 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 /// variables `larp run` set from the menu's file are left out, so the new
 /// run reads that file again. False if the new run could not be started.
 pub(super) fn restart() -> bool {
+    // The attached launcher must rebuild the command line from F10 edits
+    // and own the new process, log file and display mode.
+    if std::env::var("LARP_LAUNCHER_F10").as_deref() == Ok("managed") {
+        crate::modules::gameinput::shutdown();
+        std::process::exit(0x4C10);
+    }
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));

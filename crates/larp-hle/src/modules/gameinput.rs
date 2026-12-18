@@ -816,6 +816,7 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    pad_grace: PadGrace,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -872,6 +873,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                pad_grace: PadGrace::default(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -946,10 +948,10 @@ impl Hub {
                 }
             }
             let typed = Instant::now();
-            // The raw keyboard device and menu read these independently of
-            // the virtual pad. Skip host key polling entirely in pad mode.
-            let keys = if mouse::controls_mode() == mouse::ControlsMode::Pad {
-                Vec::new()
+            // Poll only F10 in pad gameplay. The overlay can use the
+            // keyboard while open, but the title must never receive it.
+            let keys = if mouse::controls_mode() == mouse::ControlsMode::Pad && !crate::settings::menu_open() {
+                host::menu_toggle()
             } else {
                 source.keys()
             };
@@ -962,7 +964,8 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        let title_keys = if mouse::controls_mode() == mouse::ControlsMode::Pad { Vec::new() } else { keys };
+        let events = self.state().poll(&self.devices, pads, title_keys, blocked);
         stats::polled();
         self.deliver(events);
     }
@@ -1002,6 +1005,44 @@ impl Hub {
     }
 }
 
+// A brief wireless dropout must release held buttons without switching the
+// title to a keyboard stand-in that cannot be controlled in pad mode.
+#[derive(Default)]
+struct PadGrace {
+    until: [u64; PADS],
+}
+
+impl PadGrace {
+    fn bridge(&mut self, pads: &mut [Option<PadState>; PADS], now: u64) {
+        for (pad, until) in pads.iter_mut().zip(&mut self.until) {
+            if pad.is_some() {
+                *until = now.saturating_add(8_000_000);
+            } else if now < *until {
+                *pad = Some(PadState::default());
+            }
+        }
+    }
+}
+
+#[test]
+fn xbox_dropout_releases_buttons_and_keeps_the_slot_until_timeout() {
+    let mut grace = PadGrace::default();
+    let mut pads = [None; PADS];
+    grace.bridge(&mut pads, 1);
+    assert!(pads.iter().all(Option::is_none));
+    pads[0] = Some(PadState { buttons: A, ..Default::default() });
+    grace.bridge(&mut pads, 2);
+    pads[0] = None;
+    grace.bridge(&mut pads, 5_000_000);
+    assert_eq!(pads[0].unwrap().buttons, 0);
+    pads[0] = Some(PadState { buttons: B, ..Default::default() });
+    grace.bridge(&mut pads, 6_000_000);
+    assert_eq!(pads[0].unwrap().buttons, B);
+    pads[0] = None;
+    grace.bridge(&mut pads, 14_000_000);
+    assert!(pads[0].is_none());
+}
+
 impl State {
     fn poll(
         &mut self,
@@ -1016,6 +1057,11 @@ impl State {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
+        let pad_only = mouse::controls_mode() == mouse::ControlsMode::Pad;
+        let connected = pads.each_ref().map(Option::is_some);
+        if pad_only {
+            self.pad_grace.bridge(&mut pads, now);
+        }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
@@ -1025,14 +1071,22 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
+        let fallback = (!pad_only && !any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            // At low rendered FPS an entire phone, map or vehicle-entry
+            // tap can fall between two reads. Keep the edge until one
+            // read (at most 100 ms), never a trigger, stick or stale tap.
+            let keys = if pad_only {
+                let active = !blocked && slot < PADS && connected[slot];
+                self.taps[slot].actions(pad.unwrap_or_default(), active, now)
+            } else {
+                self.taps[slot].poll(typed, capture && pad.is_some(), now)
+            };
             let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
@@ -1872,6 +1926,15 @@ mod host {
                 // SAFETY: plain struct; an empty slot just fails.
                 unsafe { XInputSetState(slot as u32, &zero) };
             }
+        }
+    }
+
+    pub(super) fn menu_toggle() -> Vec<KeyState> {
+        // SAFETY: query only the overlay shortcut while our window has focus.
+        if focused() && unsafe { GetAsyncKeyState(0x79) } < 0 {
+            key_states(std::iter::once(0x79))
+        } else {
+            Vec::new()
         }
     }
 

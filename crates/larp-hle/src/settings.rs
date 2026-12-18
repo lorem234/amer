@@ -20,6 +20,7 @@
 
 mod extra;
 mod file;
+mod launcher;
 mod look;
 mod menu;
 mod share;
@@ -686,6 +687,11 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    let mut menu = menu::Menu::default();
+    if launcher::enabled() {
+        launcher::seed(&mut opts);
+        menu.seed_launcher(&path);
+    }
     for o in &mut opts {
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
@@ -740,7 +746,7 @@ pub fn load(path: PathBuf) {
         path,
         file,
         opts,
-        menu: menu::Menu::default(),
+        menu,
         manager: None,
         live: false,
         applied: false,

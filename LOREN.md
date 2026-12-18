@@ -20,6 +20,12 @@ With an NVIDIA RTX GPU, the Standard runtime, ray tracing and DLSS installed, ch
 
 For a direct launch, double-click **Play-Series-S-30.cmd** next to **AmerLoren.exe**. This uses fullscreen and skips the intro. Leave its console window open while playing. It writes a separate `logs\series-s-*.log`. Run `Play-Series-S-30.cmd --check` to print the settings without starting the game. A correct launch shows `LARP_SERIES_S_30=1`, `LARP_RESOLUTION=1920x1080` and `LARP_FRAME_GENERATION=off`. Selecting Series S as the console under normal Play alone does not activate these overrides.
 
+## Normal Play and F10
+
+Use **AmerLoren.exe → Play** to keep your own upscaler, render scale and frame generation. Normal Play uses adaptive command list scheduling and early submission. On 12-thread Intel CPUs it also uses four translation workers and lets Windows distribute work across all cores.
+
+Press **F10** even in Xbox mode, or hold **View + Menu** on the controller. Change **Upscaler**, **Upscaler mode**, **Frame generation** and **Frame generator** in the picture settings. Some options apply on the next frame reset or restart. With the launcher minimized or left open, the in-game restart command goes through the launcher. If the launcher closes on launch, exit and reopen it to apply startup changes. Shared F10 edits are merged into the launcher when play ends or the launcher next opens. The dedicated Series S button and direct scripts are fixed profiles.
+
 ## Controller input
 
 Select **Button Prompts → Xbox** in **AmerLoren.exe** for controller-only play. Loren ignores keyboard and mouse gameplay input from startup, including when the pad is idle or disconnected. The Windows pointer stays hidden over the active game area, including the map. Windows shortcuts still work. Select **Auto** and relaunch for mixed input. Both direct shortcuts read the saved launcher choice and default to Xbox if it is missing.

@@ -591,11 +591,24 @@ namespace AmerLauncher
         public static LauncherConfig Load(string path, NativeApi.GpuInfo gpu, Size nativeRes)
         {
             LauncherConfig c = CreateAutoDefault(gpu, nativeRes);
-            if (!File.Exists(path)) return c;
+            string pending = Path.Combine(Path.GetDirectoryName(path), "data", "loren-f10.ini");
+            if (!File.Exists(path) && !File.Exists(pending)) return c;
             bool hasVramMode = false;
             try
             {
-                foreach (string raw in File.ReadAllLines(path, Encoding.UTF8))
+                var lines = File.Exists(path) ? File.ReadAllLines(path, Encoding.UTF8).ToList() : new List<string>();
+                bool sync = File.Exists(pending) && new FileInfo(pending).Length > 0;
+                if (sync)
+                {
+                    // Merge only edits made in the overlay. Other settings may
+                    // have been changed in the launcher during the session.
+                    var shared = new HashSet<string> { "resolution", "fps_cap", "upscaler", "upscaler_scale",
+                        "frame_gen", "frame_generator", "sharpening", "reflex", "display_mode", "console",
+                        "prompts", "stream_budget" };
+                    foreach (string edit in File.ReadAllLines(pending, Encoding.UTF8))
+                        if (shared.Contains(edit.Split('=')[0].Trim())) lines.Add(edit);
+                }
+                foreach (string raw in lines)
                 {
                     string line = raw.Trim();
                     if (line.Length == 0 || line.StartsWith(";") || line.StartsWith("#") || line.StartsWith("[")) continue;
@@ -645,6 +658,11 @@ namespace AmerLauncher
                 if (!hasVramMode)
                 {
                     c.VramMode = c.Optimize6GbVram ? "6 GB" : ((gpu.IsLowVram || gpu.Is8GbVram) ? "Auto" : "Off");
+                }
+                if (sync)
+                {
+                    c.Save(path);
+                    File.WriteAllText(pending, "");
                 }
             }
             catch { }
@@ -1786,7 +1804,7 @@ namespace AmerLauncher
             _qConsole = new SegmentedControl(new[] { "Series S", "Series X" }, _dpi);
             _qConsole.Width = S(172);
             _qUpscaler = new SegmentedControl(new[] { "dlss", "fsr", "xess", "dittosr", "off" }, _dpi);
-            _qScale = new ModernDropdown(new[] { "0.50", "0.5333", "0.58", "0.667", "0.77", "1.00" }, _dpi, 116, true);
+            _qScale = new ModernDropdown(new[] { "0.333", "0.50", "0.5333", "0.58", "0.667", "0.77", "1.00" }, _dpi, 116, true);
             _qFg = new SegmentedControl(new[] { "off", "2x", "3x", "4x", "5x", "6x" }, _dpi);
             _qTex = new SegmentedControl(new[] { "full", "1 level down", "2 levels down" }, _dpi);
             _qOpt6Gb = new ToggleSwitch(_dpi);
@@ -2095,7 +2113,7 @@ namespace AmerLauncher
             _segDisplayMode = new SegmentedControl(new[] { "borderless", "fullscreen", "windowed" }, _dpi);
             _segForceAf = new SegmentedControl(new[] { "16", "8", "4", "0" }, _dpi);
             _segAfterLaunch = new SegmentedControl(new[] { "minimize", "close", "keep" }, _dpi);
-            _ddStreamBudget = new ModernDropdown(new[] { "Auto", "2048", "2560", "3072", "3584", "4096" }, _dpi, 140, true);
+            _ddStreamBudget = new ModernDropdown(new[] { "Auto", "2000", "2048", "2560", "3000", "3072", "3584", "4000", "4096", "5000", "6000" }, _dpi, 140, true);
             _tgOpt6Gb = new ToggleSwitch(_dpi);
             _tgOpt8Gb = new ToggleSwitch(_dpi);
             _tgRt = new ToggleSwitch(_dpi);
@@ -2210,7 +2228,7 @@ namespace AmerLauncher
             AccentButton btnIni = new AccentButton("Edit controls.ini") { Size = Z(142, 30) };
             btnIni.Click += (s, e) => OpenControlsIni();
 
-            AddRow(flp, "Button Prompts", "Xbox uses controller only. Choose Auto for mixed input.", _segPrompts);
+            AddRow(flp, "Button Prompts", "Xbox uses controller only. F10 still opens settings.", _segPrompts);
             AddRow(flp, "DualSense Triggers & Haptics", "PS5 DualSense adaptive triggers and vibration. While ON, SDL pads (Switch Pro, generic) are not read; Xbox and DualSense/DS4 still work.", _tgDualSense);
             AddRow(flp, "Keybindings & Sensitivity", "Open controls.ini to customize mouse & keyboard keys.", btnIni);
 
@@ -3222,6 +3240,19 @@ namespace AmerLauncher
             }
         }
 
+        internal static void ApplyScheduling(Dictionary<string, string> env, int processors, string cpu)
+        {
+            env["LARP_TEXTURE_AT_CACHE"] = "1";
+            env["LARP_SEND_AS_PREPARED"] = "1";
+            env["LARP_DEFER_LISTS"] = "auto";
+            env["LARP_THIN_EARLY_PRIORITY"] = "1";
+            if (processors == 12 && cpu.EndsWith("GenuineIntel", StringComparison.OrdinalIgnoreCase))
+            {
+                env["LARP_CORES"] = "free";
+                env["LARP_THIN_THREADS"] = "4";
+            }
+        }
+
         // Only change the environment of this run. In particular, leave the
         // user's normal Play settings, including the 6 GB toggle, untouched.
         internal static void ApplySeriesS30(Dictionary<string, string> env)
@@ -3236,16 +3267,7 @@ namespace AmerLauncher
             env["LARP_DLSS_PRESET"] = "M";
             env["LARP_SHARPENING"] = "0";
             env["LARP_UI_HALF"] = "1";
-            env["LARP_TEXTURE_AT_CACHE"] = "1";
-            env["LARP_SEND_AS_PREPARED"] = "1";
-            env["LARP_DEFER_LISTS"] = "auto";
-            env["LARP_THIN_EARLY_PRIORITY"] = "1";
-            string cpu = Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER") ?? "";
-            if (Environment.ProcessorCount == 12 && cpu.EndsWith("GenuineIntel", StringComparison.OrdinalIgnoreCase))
-            {
-                env["LARP_CORES"] = "free";
-                env["LARP_THIN_THREADS"] = "4";
-            }
+            ApplyScheduling(env, Environment.ProcessorCount, Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER") ?? "");
             env["LARP_PRESENT_QUEUE"] = "1";
             foreach (string key in new[] { "LARP_TIER_A_TUNE", "LARP_EXTREME_TUNE", "LARP_FORCE_AF",
                                            "LARP_FRAME_GENERATOR", "LARP_MFG_UNLOCKER", "LARP_FG_TURN_RESET", "LARP_RENDER_SCALE",
@@ -3559,6 +3581,11 @@ namespace AmerLauncher
             else { env["LARP_PRESENT_QUEUE"] = _gpu.IsNvidia ? "1" : "0"; }
 
             if (seriesS30) ApplySeriesS30(env);
+            else if (!precompile)
+            {
+                env["LARP_LAUNCHER_F10"] = _cfg.AfterLaunch == "close" && !_cfg.Force60Hz ? "1" : "managed";
+                ApplyScheduling(env, _logicalCores, Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER") ?? "");
+            }
             args.Add("run");
             args.Add("\"" + gameExe + "\"");
             args.Add("--console");
@@ -3721,15 +3748,20 @@ namespace AmerLauncher
                             if (!string.IsNullOrEmpty(_activeExePath) && !string.IsNullOrEmpty(_activeCacheSubDir))
                                 SaveExePreloadStamp(_activeExePath, _activeCacheSubDir);
                         }
-                        bool playNext = preloadOk && _playAfterPreload;
+                        bool playNext = (preloadOk && _playAfterPreload) || (endedKind == "play" && code == 0x4C10);
                         _playAfterPreload = false; _preloadFlagPath = null; _activeCacheSubDir = null; _activeExePath = null;
                         Process endedProc = _activeProc;
                         _activeProc = null;
                         try { if (endedProc != null) endedProc.Dispose(); } catch { }
                         SetRunningUiState(false, false);
+                        if (endedKind == "play")
+                        {
+                            _cfg = LauncherConfig.Load(_configPath, _gpu, _nativeRes);
+                            PopulateControls();
+                        }
                         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
                         RefreshReadiness();
-                        if (code != 0) _lblHeroStatus.Text = string.Format("Exited with code {0} (see Logs)", code);
+                        if (code != 0 && !playNext) _lblHeroStatus.Text = string.Format("Exited with code {0} (see Logs)", code);
                         if (playNext) LaunchGame(false);
                     }));
                 }
