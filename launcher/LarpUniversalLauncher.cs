@@ -1498,6 +1498,7 @@ namespace AmerLauncher
         private System.Windows.Forms.Timer _hideTimer;
         private long _preloadTotal;
         private bool _playAfterPreload;
+        private bool _seriesSAfterPreload;
         private string _preloadFlagPath, _activeCacheSubDir, _activeExePath;
         private bool _downloadingRuntimes = false;
         private string _missingAction = "";
@@ -3050,7 +3051,9 @@ namespace AmerLauncher
 
             bool busy = _downloadingRuntimes || (_activeProc != null && !_activeProc.HasExited);
             _btnMissingFix.Visible = !busy && !string.IsNullOrEmpty(_missingAction) && _missingAction != "preload";
-            _btnSeriesS.Visible = !busy && string.IsNullOrEmpty(_missingAction) && hasExe &&
+            // A new executable needs a shader pass. Let either play button
+            // offer Compile & Play while the setup button is unused.
+            _btnSeriesS.Visible = !busy && (string.IsNullOrEmpty(_missingAction) || _missingAction == "preload") && hasExe &&
                 !isLegacyBin && _gpu.IsNvidia && hasDlss;
             _btnSeriesS.Text = SeriesSUsesDlssFg() ? "Series S 30 → 60" : "Series S 30 FPS";
 
@@ -3404,7 +3407,16 @@ namespace AmerLauncher
                     MessageBoxButtons.YesNoCancel,
                     MessageBoxIcon.Warning);
                 if (drShader == DialogResult.Cancel) return;
-                if (drShader == DialogResult.Yes) { LaunchGame(true); if (_activeKind == "preload" && _activeProc != null) _playAfterPreload = true; return; }
+                if (drShader == DialogResult.Yes)
+                {
+                    LaunchGame(true);
+                    if (_activeKind == "preload" && _activeProc != null)
+                    {
+                        _playAfterPreload = true;
+                        _seriesSAfterPreload = seriesS30;
+                    }
+                    return;
+                }
             }
 
             if (!CheckFreeRamBeforeLaunch(precompile)) return;
@@ -3773,6 +3785,8 @@ namespace AmerLauncher
                                 SaveExePreloadStamp(_activeExePath, _activeCacheSubDir);
                         }
                         bool playNext = (preloadOk && _playAfterPreload) || (endedKind == "play" && code == 0x4C10);
+                        bool seriesSNext = preloadOk && _playAfterPreload && _seriesSAfterPreload;
+                        _seriesSAfterPreload = false;
                         _playAfterPreload = false; _preloadFlagPath = null; _activeCacheSubDir = null; _activeExePath = null;
                         Process endedProc = _activeProc;
                         _activeProc = null;
@@ -3786,7 +3800,7 @@ namespace AmerLauncher
                         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
                         RefreshReadiness();
                         if (code != 0 && !playNext) _lblHeroStatus.Text = string.Format("Exited with code {0} (see Logs)", code);
-                        if (playNext) LaunchGame(false);
+                        if (playNext) LaunchGame(false, seriesSNext);
                     }));
                 }
                 catch { }
