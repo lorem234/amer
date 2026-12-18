@@ -1689,18 +1689,19 @@ fn table_constants(
         };
         // The first copies in each 64 KiB of title memory, named: what the
         // title keeps there says what would let the view be bound.
-        static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-        let (start, len) = shadow.span();
-        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        if named.len() < 32 && !named.contains(&(address >> 16)) {
-            named.push(address >> 16);
-            tracing::debug!(
-                "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
-                 the copy of {start:#x}+{len:#x}",
-                address - start,
-            );
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+            if named.len() < 32 && !named.contains(&(address >> 16)) {
+                named.push(address >> 16);
+                let (start, len) = shadow.span();
+                tracing::debug!(
+                    "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
+                     the copy of {start:#x}+{len:#x}",
+                    address - start,
+                );
+            }
         }
-        drop(named);
         list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::Copied(buffer, at))
     };
     if crate::host::late()
@@ -3200,30 +3201,24 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        let mut changed = false;
-        for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
-                if *slot != *v {
-                    *slot = *v;
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.input_vertex = None;
-        }
+        self.update_vertices(start, views.iter().copied());
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        let mut changed = false;
-        let zero = VertexView::default();
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            if *slot != zero {
-                *slot = zero;
-                changed = true;
+        self.update_vertices(start, std::iter::repeat_n(VertexView::default(), count as usize));
+    }
+
+    fn update_vertices(&mut self, start: u32, views: impl Iterator<Item = VertexView>) {
+        let mut changed = 0u32;
+        for ((i, slot), view) in self.vertex.iter_mut().enumerate().skip(start as usize).zip(views) {
+            if *slot != view {
+                *slot = view;
+                changed |= 1 << i;
             }
         }
-        if changed {
+        // Keep the title state for future layouts. A different slot mask
+        // already forces input_buffers to rebuild the host views.
+        if self.input_vertex.is_some_and(|key| key.3 & changed != 0) {
             self.input_vertex = None;
         }
     }
@@ -3748,12 +3743,12 @@ impl State {
             // without is asked again by the next draw).
             let mut whole = true;
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
-                }
-                count = slot + 1;
+            let count = (u32::BITS - slots.leading_zeros()) as usize;
+            let mut remaining = slots;
+            while remaining != 0 {
+                let slot = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let v = self.vertex[slot];
                 if v.address == 0 || v.size == 0 {
                     continue;
                 }
@@ -3762,7 +3757,7 @@ impl State {
                     continue;
                 };
                 shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
-                *view = D3D12_VERTEX_BUFFER_VIEW {
+                views[slot] = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
@@ -7636,6 +7631,9 @@ impl State {
 
     /// How the bound pipeline completes `RECTANGLES` (`HostPipeline::rects`).
     fn rect_mode(&self) -> crate::pipeline::host::RectMode {
+        if self.topology != RECTANGLES {
+            return crate::pipeline::host::RectMode::None;
+        }
         crate::pipeline::host_pipeline(self.pipeline as This)
             .map_or(crate::pipeline::host::RectMode::None, |p| p.rects)
     }
@@ -7672,13 +7670,14 @@ impl State {
             return None;
         }
         let &[target] = self.targets.as_slice() else { return None };
+        let [viewport] = self.viewports.as_slice() else { return None };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0) {
+            return None;
+        }
         let resource = crate::resource::host_copy_made(target as This)?;
         // SAFETY: the shared host copy remains live for this query.
         let desc = unsafe { resource.texture.GetDesc() };
-        let [viewport] = self.viewports.as_slice() else { return None };
-        if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28)
-            || (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0)
-        {
+        if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28) {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
@@ -8910,6 +8909,26 @@ fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
 #[cfg(test)]
 mod fixed_state_tests {
     use super::*;
+
+    #[test]
+    fn vertex_layout_invalidates_only_on_changes_to_consumed_slots() {
+        let mut state = State::default();
+        let key = ((1, 2), 3, 4, 1 << 31);
+        let v = VertexView { address: 32, size: 64, stride: 16 };
+        state.set_vertex_buffers(31, &[v]);
+        state.input_vertex = Some(key);
+        state.set_vertex_buffers(30, &[v, v, v]);
+        assert_eq!(state.vertex[30], v);
+        assert_eq!(state.input_vertex, Some(key));
+        state.clear_vertex_buffers(0, 31);
+        assert_eq!(state.vertex[30], VertexView::default());
+        assert_eq!(state.input_vertex, Some(key));
+        state.clear_vertex_buffers(31, 2);
+        assert_eq!(state.input_vertex, None);
+        state.input_vertex = Some(key);
+        state.set_vertex_buffers(31, &[v]);
+        assert_eq!(state.input_vertex, None);
+    }
 
     #[test]
     fn f32_array_eq_is_bitwise_exact() {

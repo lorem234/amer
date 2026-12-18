@@ -5320,8 +5320,66 @@ struct CardConstants {
     buffer: ID3D12Resource,
     cap: u64,
     used: u64,
-    uav_epoch: u64,
-    uav_done: Vec<usize>,
+    bind: BindCopies,
+}
+
+// One entry per source that already has its copy barrier in this bind.
+// Keep only its most recent view. The allocation is reused across draws.
+#[derive(Default)]
+struct BindCopies {
+    epoch: u64,
+    sources: Vec<(usize, ConstantCopy)>,
+}
+
+#[derive(Clone, Copy)]
+struct ConstantCopy {
+    shadow: usize,
+    offset: u64,
+    len: u64,
+    at: u64,
+}
+
+impl BindCopies {
+    fn lookup(&mut self, epoch: u64, src: usize, shadow: usize, offset: u64, len: u64) -> (Option<usize>, Option<u64>) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.sources.clear();
+        }
+        let Some(i) = self.sources.iter().position(|&(s, _)| s == src) else {
+            return (None, None);
+        };
+        let c = self.sources[i].1;
+        let same = (c.shadow, c.offset, c.len) == (shadow, offset, len);
+        (Some(i), same.then_some(c.at))
+    }
+
+    fn rotated(&mut self) {
+        // Barriers on the sources remain valid. Offsets into the old
+        // destination cannot be reused. Zero-length copies are rejected.
+        for (_, copy) in &mut self.sources {
+            copy.len = 0;
+        }
+    }
+}
+
+static REUSED_CONSTANT_COPIES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+#[test]
+fn constant_copy_reuse_is_local_to_one_bind_and_destination() {
+    let mut bind = BindCopies::default();
+    let c = ConstantCopy { shadow: 5, offset: 3, len: 48, at: 256 };
+    assert_eq!(bind.lookup(1, 10, 5, 3, 48), (None, None));
+    bind.sources.push((10, c));
+    assert_eq!(bind.lookup(1, 10, 5, 3, 48), (Some(0), Some(256)));
+    assert_eq!(bind.lookup(1, 11, 5, 3, 48), (None, None));
+    for (shadow, offset, len) in [(6, 3, 48), (5, 4, 48), (5, 3, 32)] {
+        assert_eq!(bind.lookup(1, 10, shadow, offset, len), (Some(0), None));
+    }
+    bind.rotated();
+    assert_eq!(bind.lookup(1, 10, 5, 3, 48), (Some(0), None));
+    bind.sources[0].1 = c;
+    assert_eq!(bind.lookup(2, 10, 5, 3, 48), (None, None));
 }
 
 /// Pooled `HostList::card_constants` buffers (`64 KiB` default, capped at
@@ -14728,7 +14786,7 @@ impl HostList {
     }
 
     /// Marks the start of a draw/dispatch bind so [`Self::card_constants_at`]
-    /// deduplicates source barriers only across constant views of the same bind.
+    /// deduplicates source barriers and identical snapshots within this bind.
     pub(crate) fn begin_bind_constants(&self) {
         self.card_const_epoch.fetch_add(1, Ordering::Relaxed);
     }
@@ -14754,9 +14812,18 @@ impl HostList {
         if c.is_none() {
             let cap = if room <= CARD_CONST_FIRST { CARD_CONST_FIRST } else { CARD_CONST_LARGE };
             let buffer = take_card_const(host, cap)?;
-            *c = Some(CardConstants { buffer, cap, used: 0, uav_epoch: epoch, uav_done: Vec::with_capacity(4) });
+            *c = Some(CardConstants { buffer, cap, used: 0, bind: BindCopies::default() });
         }
         let cc = c.as_mut()?;
+        let src = shadow.buffer.as_raw() as usize;
+        let key = std::ptr::from_ref(shadow) as usize;
+        let (entry, reuse) = cc.bind.lookup(epoch, src, key, offset, len);
+        if let Some(at) = reuse {
+            // The first view already registered the read and transitioned
+            // the snapshot for both CBV and SRV access. No draw intervenes.
+            REUSED_CONSTANT_COPIES.fetch_add(1, Ordering::Relaxed);
+            return Some((cc.buffer.clone(), at));
+        }
         if cc.used + room > cc.cap {
             if cc.cap < CARD_CONST_LARGE && room <= CARD_CONST_LARGE {
                 let bigger = take_card_const(host, CARD_CONST_LARGE)?;
@@ -14764,27 +14831,25 @@ impl HostList {
                 self.deferred().hold_upload(old, cc.cap);
                 cc.cap = CARD_CONST_LARGE;
                 cc.used = 0;
+                cc.bind.rotated();
             } else {
                 return None;
             }
         }
-        if cc.uav_epoch != epoch {
-            cc.uav_epoch = epoch;
-            cc.uav_done.clear();
-        }
         let at = cc.used;
         cc.used += room;
-        let src_ptr = shadow.buffer.as_raw() as usize;
-        let need_src_barrier = !cc.uav_done.contains(&src_ptr);
-        if need_src_barrier {
-            cc.uav_done.push(src_ptr);
+        let snapshot = ConstantCopy { shadow: key, offset, len, at };
+        if let Some(i) = entry {
+            cc.bind.sources[i].1 = snapshot;
+        } else {
+            cc.bind.sources.push((src, snapshot));
         }
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above). `cc.buffer` is bump-allocated so `[at, at + len)`
         // never overlaps any previously-copied constant view, allowing Enhanced
         // Buffer Barriers without `READ -> COPY_DEST` ping-pong stalls.
         unsafe {
-            if need_src_barrier {
+            if entry.is_none() {
                 let uav = shadow.host_shape().1.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
                 let (sync_before, access_before) = if uav {
                     (
@@ -17068,6 +17133,10 @@ impl Meter {
         crate::nullviews::line(frames);
         let busy = card_clock_line(frames, ms);
         crate::dlssfg::sync_second(frames, fps, busy);
+        let reused = REUSED_CONSTANT_COPIES.swap(0, Ordering::Relaxed);
+        if reused != 0 {
+            tracing::info!(reused, "GPU constant copies avoided within draw or dispatch binds");
+        }
         self.headline.add(
             elapsed.as_secs_f64(),
             frames,

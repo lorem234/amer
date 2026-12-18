@@ -30,6 +30,10 @@ On 12-thread Intel systems, normal **Play** with the above configuration at 1920
 
 This configuration sets `LARP_FG_FENCE_CAP=adaptive`. Initially each game update waits for the latest GPU frame. After two consecutive one-second intervals with repeated waits, FPS below target and enough GPU and memory headroom, the game can start one update earlier. This may increase input latency by up to one frame. The tighter limit returns under pressure, after a history reset or long pause, or when the render rate holds near 30 FPS. Resource fences remain active at both limits.
 
+The workers alternate between the oldest eligible list and a short scan for longer backlogs. Lists blocking submission still take priority. The renderer skips unused vertex slots and reuses identical GPU constant copies within a single draw or dispatch. The log reports avoided copies when present.
+
+Adaptive sync tolerates a single GPU load spike just below 98% when waits are short. It returns to one frame immediately at 98% or if the older frame blocks for two frame periods. A GPU-heavy scene at one frame no longer restarts the cooldown every second. The adaptive log includes the sampled render rate and estimated GPU load.
+
 Press **F10** even in Xbox mode, or hold **View + Menu** on the controller. Use **Upscaling** for the upscaler and render scale, and **Frames** for frame generation and Reflex. Some options apply on the next frame reset or restart. With the launcher minimized or left open, the in-game restart command goes through the launcher. If the launcher closes on launch, exit and reopen it to apply startup changes. Shared F10 edits are merged into the launcher when play ends or the launcher next opens. Both launcher buttons allow edits. Use Play to retain custom values on the next launch. The Series S button reapplies its preset each time. Direct scripts use fixed profiles.
 
 ## Controller input

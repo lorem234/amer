@@ -445,9 +445,9 @@ fn give_back_to(streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 
-// Ordinary hand-offs stay FIFO. A worker draining a long background list
-// checks for blocked submissions only between complete chunks (VODKA #811).
-const WORKER_QUANTUM: usize = 4;
+// Only yield between complete chunks. While a submission is blocked, check
+// twice as often, without taking the ready lock on the ordinary path.
+const WORKER_QUANTUM: usize = 2;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn early_priority() -> bool {
@@ -475,14 +475,35 @@ impl Drop for Submission {
     }
 }
 
-fn take_required(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
-    let index = ready.iter().position(|r| r.required.load(Acquire))?;
-    ready.remove(index)
+// Start long backlogs early so a single translator is less likely to hold
+// up the end of a batch. Only inspect a worker wave under the queue lock.
+// These counters are hints. Never take an inner lock while holding READY.
+fn take_wave(ready: &mut VecDeque<Arc<Recording>>, first: usize, required: bool) -> Option<Arc<Recording>> {
+    let mut best = first;
+    let mut largest = 0;
+    for (i, r) in ready.iter().enumerate().skip(first).take(6) {
+        if required && i != first && !r.required.load(Acquire) {
+            continue;
+        }
+        if r.waiters.load(Relaxed) != 0 {
+            best = i;
+            break;
+        }
+        let pending = r.handed.load(Relaxed).saturating_sub(r.translated.load(Relaxed));
+        if pending > largest {
+            best = i;
+            largest = pending;
+        }
+    }
+    ready.remove(best)
 }
 
-fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool) -> Option<Arc<Recording>> {
-    if submitting && let Some(required) = take_required(ready) {
-        return Some(required);
+fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool, balance: bool) -> Option<Arc<Recording>> {
+    if submitting && let Some(first) = ready.iter().position(|r| r.required.load(Acquire)) {
+        return if balance { take_wave(ready, first, true) } else { ready.remove(first) };
+    }
+    if balance && ready.len() > 1 {
+        return take_wave(ready, 0, false);
     }
     ready.pop_front()
 }
@@ -494,7 +515,8 @@ fn handoff(
     if current.required.load(Acquire) || current.waiters.load(Acquire) != 0 {
         return None;
     }
-    let next = take_required(ready)?;
+    let first = ready.iter().position(|r| r.required.load(Acquire))?;
+    let next = take_wave(ready, first, true)?;
     ready.push_back(current.clone());
     Some(next)
 }
@@ -829,11 +851,15 @@ fn start() {
             crate::host::thread_cpu::worker_started(i);
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
+            let prioritize = early_priority();
+            // Alternate with the oldest eligible job to bound starvation.
+            let mut balance = i.is_multiple_of(2);
             loop {
                 let mut recording = {
                     let mut ready = held(&READY);
                     loop {
-                        if let Some(r) = take_ready(&mut ready, SUBMITTING.load(Acquire) != 0) {
+                        if let Some(r) = take_ready(&mut ready, SUBMITTING.load(Acquire) != 0, prioritize && balance) {
+                            balance = !balance;
                             break r;
                         }
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
@@ -2075,6 +2101,30 @@ mod priority_tests {
     use super::*;
 
     #[test]
+    fn balance_uses_remaining_chunks_within_priority_and_keeps_a_fifo_turn() {
+        let job = |handed, translated, required| {
+            let r = Arc::new(Recording::new(0));
+            r.required.store(required, Release);
+            r.handed.store(handed, Release);
+            r.translated.store(translated, Release);
+            r
+        };
+        let a = job(12, 11, true);
+        let b = job(6, 0, true);
+        let c = job(20, 0, false);
+        let d = job(5, 0, true);
+        let mut q = VecDeque::from([c.clone(), a.clone(), b.clone(), d.clone()]);
+        assert!(Arc::ptr_eq(&take_ready(&mut q, true, true).unwrap(), &b));
+        assert!(Arc::ptr_eq(&take_ready(&mut q, true, false).unwrap(), &a));
+        assert!(Arc::ptr_eq(&take_ready(&mut q, true, true).unwrap(), &d));
+        q.push_front(a.clone());
+        assert!(Arc::ptr_eq(&take_ready(&mut q, false, true).unwrap(), &c));
+        q.push_front(b.clone());
+        a.waiters.store(1, Release);
+        assert!(Arc::ptr_eq(&take_ready(&mut q, false, true).unwrap(), &a));
+    }
+
+    #[test]
     fn early_priority_is_stable_and_normal_work_stays_fifo() {
         let job = |req: bool| {
             let r = Arc::new(Recording::new(0));
@@ -2085,11 +2135,11 @@ mod priority_tests {
         let mut queue = VecDeque::from([a.clone(), b.clone(), c.clone(), d.clone()]);
         let mut fifo = queue.clone();
         for expected in [&b, &d, &a, &c] {
-            assert!(Arc::ptr_eq(&take_ready(&mut queue, true).unwrap(), expected));
+            assert!(Arc::ptr_eq(&take_ready(&mut queue, true, true).unwrap(), expected));
         }
         assert!(queue.is_empty());
         for expected in [&a, &b, &c, &d] {
-            assert!(Arc::ptr_eq(&take_ready(&mut fifo, false).unwrap(), expected));
+            assert!(Arc::ptr_eq(&take_ready(&mut fifo, false, false).unwrap(), expected));
         }
     }
 
