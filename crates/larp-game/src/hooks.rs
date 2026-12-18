@@ -2204,6 +2204,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             story_cond_slots: 0x9DF_7A28,
             story_cond_table_ptr: 0x9DF_7A30,
             script_mutex: 0xAAD_44E0,
+            weather_mutex: 0xAB4_5E60,
             atmos_preset_mgr_ptr: 0x856_E340,
             on_mission_flag: 0x9E4_0E38,
             clock_paused_flag: 0x7F0_28B3,
@@ -2367,6 +2368,7 @@ pub struct WeatherGlobals {
     pub story_cond_slots: usize,
     pub story_cond_table_ptr: usize,
     pub script_mutex: usize,
+    pub weather_mutex: usize,
     pub atmos_preset_mgr_ptr: usize,
     pub on_mission_flag: usize,
     pub clock_paused_flag: usize,
@@ -2410,6 +2412,8 @@ mod tests {
         let w = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
             .and_then(|h| h.weather)
             .expect("the build's weather entry");
+        assert_eq!(w.globals.script_mutex, 0xAAD_44E0);
+        assert_eq!(w.globals.weather_mutex, 0xAB4_5E60);
         assert_eq!(w.overtime_persist_patch.old.len(), w.overtime_persist_patch.new.len());
         assert_eq!(w.overtime_persist_patch.old, &[0x41, 0xB0, 0x01]);
         assert_eq!(w.overtime_persist_patch.new, &[0x41, 0x88, 0xD8]);

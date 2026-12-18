@@ -50,12 +50,13 @@ const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 92] = [
+const RUNTIME_ONLY: [&str; 93] = [
     "LARP_DEFER_LISTS",
     "LARP_THIN_THREADS",
     "LARP_SERIES_S_30",
     "LARP_TEXTURE_AT_CACHE",
     "LARP_WEATHER_FIX",
+    "LARP_WEATHER",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -754,6 +755,7 @@ mod tests {
         for (key, value) in [
             ("LARP_TRACY_FINE", "1"),
             ("LARP_WEATHER_FIX", "0"),
+            ("LARP_WEATHER", "off"),
             ("LARP_SERIES_S_30", "1"),
             ("LARP_DEFER_LISTS", "auto"),
             ("LARP_THIN_THREADS", "4"),

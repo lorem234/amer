@@ -5,6 +5,7 @@ AMER is built on top of the work of upstream developers and community contributo
 ## Upstream
 
 - **[sov87/larp-weather-fix](https://github.com/sov87/larp-weather-fix/tree/4a675df68a4da2dc4c6a98cba80c49621bb29b68/rust)** (GPL-3.0-or-later). Native weather module, hook definitions and tests.
+- **[larp-more-better v0.6.3](https://github.com/larp-more-better/larp-more-better/blob/v0.6.3/apps/larp/src/weather.rs)**. Scripted weather protection, season synchronization, weather hook rollback and regression tests.
 - **[larpcity/larp #6271](https://github.com/larpcity/larp/pull/6271)** (GPL-3.0-or-later). Adapted the pooled render target clear, barrier batching and regression tests for AMER's tiled renderer.
 
 - **[larpcity/larp](https://github.com/larpcity/larp)** (GNU GPL v3.0)

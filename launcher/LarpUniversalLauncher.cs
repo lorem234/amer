@@ -3416,8 +3416,11 @@ namespace AmerLauncher
             env["TEMP"] = env["TMP"] = Path.Combine(_larpRoot, "temp");
             Directory.CreateDirectory(env["LOCALAPPDATA"]);
             Directory.CreateDirectory(env["TEMP"]);
-            string weather = Environment.GetEnvironmentVariable("LARP_WEATHER_FIX");
-            if (!string.IsNullOrWhiteSpace(weather)) env["LARP_WEATHER_FIX"] = weather;
+            foreach (string name in new[] { "LARP_WEATHER_FIX", "LARP_WEATHER" })
+            {
+                string weather = Environment.GetEnvironmentVariable(name);
+                if (!string.IsNullOrWhiteSpace(weather)) env[name] = weather;
+            }
             env["LARP_DATA_DIR"] = Path.Combine(_larpRoot, "data");
             env["LARP_DLSS_PATH"] = Path.Combine(_larpRoot, @"bin\dlss");
             env["LARP_FSR_PATH"] = Path.Combine(_larpRoot, @"bin\fsr");

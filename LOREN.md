@@ -8,7 +8,9 @@ This branch builds a separate Windows x64 edition of AMER 5.2.8.1. Keep this bui
 
 The launcher keeps saves, settings, mods, logs, temporary files and caches in its own folder. It refuses to launch beside the original binaries. It uses the `larp-loren.exe` NVIDIA profile and never imports global saves automatically. To update, replace the two Loren executables from a newer successful build. Copying old saves again would overwrite your newer progress.
 
-The standard runtime includes [sov87's weather fix](https://github.com/sov87/larp-weather-fix) and a targeted clear for discarded water render targets. Check `logs\play.log` for `weather: dynamic weather & season fixes installed (11/11 hooks)`. Set `LARP_WEATHER_FIX=0` before launching to disable it. Avoid loading a second weather fix via ReShade. The **Water Halo Alias Fix** option enables stricter memory sharing at extra VRAM cost and can stay off for the new clear.
+The standard runtime includes [sov87's weather fix](https://github.com/sov87/larp-weather-fix) with [v0.6.3 safeguards](https://github.com/larp-more-better/larp-more-better/blob/v0.6.3/apps/larp/src/weather.rs) for missions, scripted storms and special weather cycles. It checks all 11 hook sites before installation and rolls back changes if a hook fails. If rollback fails, startup stops. Check `logs\play.log` for `weather: dynamic weather & season fixes installed (11/11 hooks)`. Either `LARP_WEATHER_FIX=0` or `LARP_WEATHER=off` disables the fix, including in the Series S shortcut. Avoid loading a second weather fix via ReShade.
+
+The renderer clears discarded water render targets. The **Water Halo Alias Fix** option enables stricter memory sharing at extra VRAM cost and can stay off for this clear.
 
 For optional No-RT or Legacy mode, name the separate copy of the stock legacy executable `bin\legacy\larp-loren-legacy.exe`. This prebuilt fallback keeps its own `cache\legacy` and lacks the changes in the standard runtime.
 

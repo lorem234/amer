@@ -9,7 +9,7 @@ if not exist "bin\dlss\nvngx_dlss.dll" goto :missing
 if not exist "game-dir.txt" goto :missing
 
 rem Only the child receives the profile. Ignore inherited paths and graphics settings.
-for /f "tokens=1 delims==" %%K in ('set LARP_ 2^>nul') do if /i not "%%K"=="LARP_WEATHER_FIX" set "%%K="
+for /f "tokens=1 delims==" %%K in ('set LARP_ 2^>nul') do if /i not "%%K"=="LARP_WEATHER_FIX" if /i not "%%K"=="LARP_WEATHER" set "%%K="
 set /p "LARP_GAME_DIR="<"game-dir.txt"
 set "LARP_CACHE_DIR=%~dp0cache"
 set "LARP_PIPELINE_CACHE_DIR=%~dp0cache\pipelines"
