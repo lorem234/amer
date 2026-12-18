@@ -816,7 +816,6 @@ struct Slot {
 
 struct State {
     mapped: bool,
-    pad_grace: PadGrace,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -873,7 +872,6 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
-                pad_grace: PadGrace::default(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1005,44 +1003,6 @@ impl Hub {
     }
 }
 
-// A brief wireless dropout must release held buttons without switching the
-// title to a keyboard stand-in that cannot be controlled in pad mode.
-#[derive(Default)]
-struct PadGrace {
-    until: [u64; PADS],
-}
-
-impl PadGrace {
-    fn bridge(&mut self, pads: &mut [Option<PadState>; PADS], now: u64) {
-        for (pad, until) in pads.iter_mut().zip(&mut self.until) {
-            if pad.is_some() {
-                *until = now.saturating_add(8_000_000);
-            } else if now < *until {
-                *pad = Some(PadState::default());
-            }
-        }
-    }
-}
-
-#[test]
-fn xbox_dropout_releases_buttons_and_keeps_the_slot_until_timeout() {
-    let mut grace = PadGrace::default();
-    let mut pads = [None; PADS];
-    grace.bridge(&mut pads, 1);
-    assert!(pads.iter().all(Option::is_none));
-    pads[0] = Some(PadState { buttons: A, ..Default::default() });
-    grace.bridge(&mut pads, 2);
-    pads[0] = None;
-    grace.bridge(&mut pads, 5_000_000);
-    assert_eq!(pads[0].unwrap().buttons, 0);
-    pads[0] = Some(PadState { buttons: B, ..Default::default() });
-    grace.bridge(&mut pads, 6_000_000);
-    assert_eq!(pads[0].unwrap().buttons, B);
-    pads[0] = None;
-    grace.bridge(&mut pads, 14_000_000);
-    assert!(pads[0].is_none());
-}
-
 impl State {
     fn poll(
         &mut self,
@@ -1058,10 +1018,6 @@ impl State {
             keys.clear();
         }
         let pad_only = mouse::controls_mode() == mouse::ControlsMode::Pad;
-        let connected = pads.each_ref().map(Option::is_some);
-        if pad_only {
-            self.pad_grace.bridge(&mut pads, now);
-        }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
@@ -1082,7 +1038,7 @@ impl State {
             // tap can fall between two reads. Keep the edge until one
             // read (at most 100 ms), never a trigger, stick or stale tap.
             let keys = if pad_only {
-                let active = !blocked && slot < PADS && connected[slot];
+                let active = !blocked && pad.is_some();
                 self.taps[slot].actions(pad.unwrap_or_default(), active, now)
             } else {
                 self.taps[slot].poll(typed, capture && pad.is_some(), now)

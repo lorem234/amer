@@ -1791,6 +1791,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launcher_f10_graphics_rows_have_editors_after_startup() {
+        use crate::settings::{Opt, SETTINGS, file, launcher};
+        let mut s = State {
+            path: Default::default(), file: file::File::parse(""),
+            opts: Vec::new(), menu: menu::Menu::default(), manager: None,
+            live: true, applied: true,
+        };
+        for (key, text, value) in [
+            ("upscaler", "dlss", 1.0), ("upscaler_mode", "0.50", 0.5),
+            ("frame_generation", "2x", 1.0), ("frame_generator", "dlss", 1.0),
+            ("frame_rate", "30", 30.0), ("reflex", "off", 0.0),
+        ] {
+            let def = SETTINGS.iter().find(|setting| setting.key == key).unwrap();
+            s.opts.push(Opt {
+                def, wanted: None, running: None, queued: None, title: None,
+                env: Some((text.into(), value)),
+            });
+        }
+        for i in 0..s.opts.len() {
+            assert!(values_of(&s, &Item::Opt(i)).is_none());
+        }
+        launcher::seed(&mut s.opts);
+        for (i, opt) in s.opts.iter().enumerate() {
+            let (count, selected) = values_of(&s, &Item::Opt(i)).expect("F10 row still locked");
+            assert!(count > 1 && selected > 0, "{}", opt.def.key);
+        }
+    }
+
+    #[test]
     fn untested_tabs() {
         assert_eq!(untested_tab("shadow_soft_shadows"), 1);
         assert_eq!(untested_tab("rt_local_shadows"), 1);

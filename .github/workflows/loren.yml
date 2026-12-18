@@ -39,7 +39,7 @@ jobs:
         run: |
           cargo test --locked -p larp --bin larp -- weather::tests::
       - name: Test controller-only mode and cursor scope
-        run: cargo test --locked -p larp-hle --lib -- idle_or_disconnected_pads gamepad_cursor_hides_only_over_foreground_client_area pad_blocks_game_input launcher_f10 xbox_dropout xbox_actions menu_poll_state_boundary
+        run: cargo test --locked -p larp-hle --lib -- idle_or_disconnected_pads gamepad_cursor_hides_only_over_foreground_client_area pad_blocks_game_input launcher_f10 xbox_actions menu_poll_state_boundary
       - name: Test command list scheduling, pacing, render barriers and caches
         run: |
           cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests:: frame::tests:: texture_at_cache_tests:: sendprep::tests:: thin::adapt::tests:: thin::priority_tests::
@@ -105,6 +105,19 @@ jobs:
           # Exercise the direct entry point with an empty fixture, never a title.
           $dir = Join-Path $env:RUNNER_TEMP 'Loren direct test'
           New-Item -ItemType Directory -Path "$dir/bin/dlss" | Out-Null
+          New-Item -ItemType Directory -Path "$dir/data" | Out-Null
+          Add-Type -AssemblyName System.Drawing
+          $configType = $assembly.GetType('AmerLauncher.LauncherConfig',$true)
+          $gpu = [Activator]::CreateInstance($assembly.GetType('AmerLauncher.NativeApi+GpuInfo',$true))
+          $native = [Drawing.Size]::new(1920,1080)
+          $cfgPath = "$dir/launcher-config.ini"
+          Set-Content -Encoding ASCII $cfgPath @('prompts = xbox', 'upscaler = dlss', 'frame_gen = 2x')
+          Set-Content -Encoding ASCII "$dir/data/loren-f10.ini" @('upscaler = fsr','upscaler_scale = 0.58','frame_gen = off')
+          foreach ($pass in 1,2) {
+            $cfg = $configType.GetMethod('Load').Invoke($null, [object[]]@($cfgPath,$gpu,$native))
+            if ($cfg.Upscaler -ne 'fsr' -or $cfg.UpscalerScale -ne '0.58' -or $cfg.FrameGen -ne 'off' -or
+                $cfg.Prompts -ne 'xbox') { throw 'F10 edits failed to persist across launcher loads' }
+          }
           Copy-Item launcher/Play-Series-S-30.cmd,dist/AmerLoren.exe $dir
           New-Item -ItemType File -Path "$dir/bin/larp-loren.exe","$dir/bin/dlss/nvngx_dlss.dll","$dir/game_scarlett_master.exe" | Out-Null
           Set-Content -Encoding ASCII "$dir/game-dir.txt" $dir

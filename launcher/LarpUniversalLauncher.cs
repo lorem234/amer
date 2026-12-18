@@ -3073,7 +3073,7 @@ namespace AmerLauncher
                 _lblHeroStatus.Text = warmCache
                     ? "New update detected \u2014 click Fast Compile Shaders before playing."
                     : "Shaders are not compiled yet \u2014 click Fast Compile Shaders before playing.";
-            else _lblHeroStatus.Text = _btnSeriesS.Visible ? "Series S 30 FPS uses 1080p DLSS without frame generation." : "";
+            else _lblHeroStatus.Text = "Play uses your settings. Press F10 in game for Upscaling and Frames.";
         }
 
         private void SyncDiskWatchTimer(bool needWatch)

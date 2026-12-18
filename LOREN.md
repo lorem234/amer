@@ -24,7 +24,7 @@ For a direct launch, double-click **Play-Series-S-30.cmd** next to **AmerLoren.e
 
 Use **AmerLoren.exe → Play** to keep your own upscaler, render scale and frame generation. Normal Play uses adaptive command list scheduling and early submission. On 12-thread Intel CPUs it also uses four translation workers and lets Windows distribute work across all cores.
 
-Press **F10** even in Xbox mode, or hold **View + Menu** on the controller. Change **Upscaler**, **Upscaler mode**, **Frame generation** and **Frame generator** in the picture settings. Some options apply on the next frame reset or restart. With the launcher minimized or left open, the in-game restart command goes through the launcher. If the launcher closes on launch, exit and reopen it to apply startup changes. Shared F10 edits are merged into the launcher when play ends or the launcher next opens. The dedicated Series S button and direct scripts are fixed profiles.
+Press **F10** even in Xbox mode, or hold **View + Menu** on the controller. Use **Upscaling** for the upscaler and render scale, and **Frames** for frame generation and Reflex. Some options apply on the next frame reset or restart. With the launcher minimized or left open, the in-game restart command goes through the launcher. If the launcher closes on launch, exit and reopen it to apply startup changes. Shared F10 edits are merged into the launcher when play ends or the launcher next opens. The dedicated Series S button and direct scripts are fixed profiles.
 
 ## Controller input
 
