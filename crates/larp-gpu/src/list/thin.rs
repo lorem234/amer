@@ -823,8 +823,10 @@ fn threads() -> usize {
 
 fn start() {
     let n = threads();
+    let mut started = 0;
     for i in 0..n {
         let worker = move || {
+            crate::host::thread_cpu::worker_started(i);
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
             loop {
@@ -844,9 +846,11 @@ fn start() {
         };
         if let Err(e) = std::thread::Builder::new().name(format!("larp-list-{i}")).spawn(worker) {
             tracing::warn!(error = %e, "deferred lists: a thread less to translate them");
+        } else {
+            started += 1;
         }
     }
-    tracing::info!(threads = n, "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)");
+    tracing::info!(threads = started, requested = n, "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)");
 }
 
 /// The front of a title list whose calls are written down.

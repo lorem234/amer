@@ -428,6 +428,7 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::host::thread_cpu::SIMULATION.note();
     let Some(api) = api() else {
         crate::dlssfg::wait_previous_frame();
         return;
@@ -486,6 +487,7 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
+    crate::host::thread_cpu::RENDER.note();
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
@@ -506,6 +508,7 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
+    crate::host::thread_cpu::SUBMIT.note();
     let Some(api) = api() else { return };
     let frame = {
         let mut submitting = submitting();

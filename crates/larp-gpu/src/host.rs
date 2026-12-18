@@ -28,6 +28,7 @@ use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 pub(crate) mod sendprep;
+pub(crate) mod thread_cpu;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -16872,6 +16873,7 @@ struct Meter {
     /// second's, and the line is logged every fifth second.
     line_frames: u64,
     cpu_ticks: Option<u64>,
+    thread_cpu: thread_cpu::Sampler,
     /// The logged line's figures since it was last logged.
     headline: Headline,
     drawn: u64,
@@ -16894,6 +16896,7 @@ impl Meter {
             frames: 0,
             line_frames: 0,
             cpu_ticks: process_cpu_ticks(),
+            thread_cpu: thread_cpu::Sampler::default(),
             headline: Headline::default(),
             drawn: crate::draw::drawn(),
             logged: now,
@@ -17149,6 +17152,7 @@ impl Meter {
                 tracing::info!("process CPU: {cores:.2} logical cores on average, {cpu_ms:.1} ms across threads per frame");
             }
             self.cpu_ticks = current;
+            self.thread_cpu.report(elapsed);
             self.intervals_line();
             crate::submitahead::line(line_frames);
             #[cfg(feature = "diagnostics")]

@@ -3295,14 +3295,14 @@ namespace AmerLauncher
                 env["LARP_UPSCALER"] != "dlss" || env["LARP_FRAME_GENERATION"] != "2x" ||
                 !env.ContainsKey("LARP_FRAME_GENERATOR") || env["LARP_FRAME_GENERATOR"] != "dlss") return;
 
-            // Record directly instead of serializing commands and replaying
-            // them on the same game threads. Offload ordered queue submission.
-            env["LARP_CORES"] = "fast";
-            env["LARP_DEFER_LISTS"] = "0";
-            env.Remove("LARP_THIN_THREADS");
-            env.Remove("LARP_THIN_EARLY_PRIORITY");
+            // Keep all six translators active. Auto can switch back to
+            // translating on game threads. Leave CPU placement to Windows.
+            env["LARP_CORES"] = "free";
+            env["LARP_DEFER_LISTS"] = "1";
+            env["LARP_THIN_THREADS"] = "6";
+            env["LARP_THIN_EARLY_PRIORITY"] = "1";
             env["LARP_SEND_AS_PREPARED"] = "0";
-            env["LARP_SUBMIT_AHEAD"] = "1";
+            env.Remove("LARP_SUBMIT_AHEAD");
             // The runtime checks both adapter memory and output dimensions.
             env["LARP_UI_HALF"] = "1";
         }
