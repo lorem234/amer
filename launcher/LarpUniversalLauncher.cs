@@ -2210,7 +2210,7 @@ namespace AmerLauncher
             AccentButton btnIni = new AccentButton("Edit controls.ini") { Size = Z(142, 30) };
             btnIni.Click += (s, e) => OpenControlsIni();
 
-            AddRow(flp, "Button Prompts", "Controller or keyboard button icons shown in-game.", _segPrompts);
+            AddRow(flp, "Button Prompts", "Xbox uses controller only. Choose Auto for mixed input.", _segPrompts);
             AddRow(flp, "DualSense Triggers & Haptics", "PS5 DualSense adaptive triggers and vibration. While ON, SDL pads (Switch Pro, generic) are not read; Xbox and DualSense/DS4 still work.", _tgDualSense);
             AddRow(flp, "Keybindings & Sensitivity", "Open controls.ini to customize mouse & keyboard keys.", btnIni);
 
@@ -3212,6 +3212,16 @@ namespace AmerLauncher
         // ====================================================================
         // Launch Engine (Silent Universal Best Practices Under the Hood)
         // ====================================================================
+        internal static void ApplyInputMode(Dictionary<string, string> env, string prompts)
+        {
+            env["LARP_PROMPTS"] = prompts;
+            if (string.Equals(prompts, "xbox", StringComparison.OrdinalIgnoreCase))
+            {
+                env["LARP_CONTROLS"] = "pad";
+                env["LARP_MAP_MOUSE"] = "0";
+            }
+        }
+
         // Only change the environment of this run. In particular, leave the
         // user's normal Play settings, including the 6 GB toggle, untouched.
         internal static void ApplySeriesS30(Dictionary<string, string> env)
@@ -3465,7 +3475,7 @@ namespace AmerLauncher
             int af;
             if (int.TryParse(_cfg.ForceAf, out af) && af > 0) env["LARP_FORCE_AF"] = af.ToString(CultureInfo.InvariantCulture);
 
-            env["LARP_PROMPTS"] = _cfg.Prompts;
+            ApplyInputMode(env, _cfg.Prompts);
             if (!_cfg.DualSense) { env["LARP_DUALSENSE"] = "0"; env["LARP_DS_TRIGGERS"] = "0"; env["LARP_DS_HAPTICS"] = "0"; }
             else { env["LARP_DS_TRIGGERS"] = "1"; env["LARP_DS_HAPTICS"] = "1"; string sdlOff = Path.Combine(_larpRoot, @"bin\sdl-off"); try { Directory.CreateDirectory(sdlOff); string stray = Path.Combine(sdlOff, "SDL3.dll"); if (File.Exists(stray)) File.Delete(stray); } catch { } env["LARP_SDL_PATH"] = sdlOff; } // SDL3 found = SDL owns pads and the HID PlayStation reader (adaptive triggers, light bar) never runs (gameinput.rs:1085)
 

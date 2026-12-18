@@ -3,7 +3,8 @@
 //! and the DualShock 4 and DualSense too), else from XInput (`host`);
 //! while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
+//! too. Explicit pad mode skips both keyboard paths. A poll thread turns
+//! host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect. `LARP_INPUT_SCRIPT`
 //! plays a script of presses on host slot 0 (`script`).
 #![allow(non_snake_case)]
@@ -269,12 +270,11 @@ impl PadActivity {
 
     fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
 
-    fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
+    fn maps_keys(&self, mode: mouse::ControlsMode, now: u64) -> bool {
         match mode {
             mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
             mouse::ControlsMode::Mnk => true,
-            // Preserve the legacy keyboard stand-in in pad mode.
-            mouse::ControlsMode::Pad => !ever_used,
+            mouse::ControlsMode::Pad => false,
         }
     }
 }
@@ -282,7 +282,7 @@ impl PadActivity {
 static ACTIVITY: PadActivity = PadActivity::new();
 
 fn maps_keys() -> bool {
-    ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+    ACTIVITY.maps_keys(mouse::controls_mode(), now())
 }
 
 #[cfg(test)]
@@ -292,20 +292,23 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     let activity = PadActivity::new();
     let pressed = PadState { buttons: A, ..Default::default() };
     activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
-    assert!(activity.maps_keys(Auto, false, 10));
+    assert!(activity.maps_keys(Auto, 10));
+    assert!(!activity.maps_keys(Pad, 10));
     activity.observe(0, &pressed, 100);
-    assert!(!activity.maps_keys(Auto, true, 101));
-    assert!(activity.maps_keys(Mnk, true, 101));
+    assert!(!activity.maps_keys(Auto, 101));
+    assert!(activity.maps_keys(Mnk, 101));
+    assert!(!activity.maps_keys(Pad, 101));
     // Polling a held, unchanged packet renews its priority.
     activity.observe(0, &pressed, 290_100);
     activity.observe(1, &pressed, 300_000);
     activity.gone(0);
-    assert!(!activity.maps_keys(Auto, true, 599_999));
-    assert!(activity.maps_keys(Auto, true, 600_000));
+    assert!(!activity.maps_keys(Auto, 599_999));
+    assert!(activity.maps_keys(Auto, 600_000));
+    assert!(!activity.maps_keys(Pad, 600_000));
     activity.observe(1, &pressed, 610_000);
     activity.gone(1);
-    assert!(activity.maps_keys(Auto, true, 610_001));
-    assert!(!activity.maps_keys(Pad, true, 610_001));
+    assert!(activity.maps_keys(Auto, 610_001));
+    assert!(!activity.maps_keys(Pad, 610_001));
 }
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
@@ -943,7 +946,13 @@ impl Hub {
                 }
             }
             let typed = Instant::now();
-            let keys = source.keys();
+            // The raw keyboard device and menu read these independently of
+            // the virtual pad. Skip host key polling entirely in pad mode.
+            let keys = if mouse::controls_mode() == mouse::ControlsMode::Pad {
+                Vec::new()
+            } else {
+                source.keys()
+            };
             stats::poll_host(wait, typed.elapsed());
             (pads, keys)
         };

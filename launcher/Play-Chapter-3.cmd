@@ -23,14 +23,14 @@ set "LARP_XESS_PATH=%~dp0bin\xess"
 set "LARP_SDL_PATH=%~dp0bin"
 if exist "bin\shader-replace\" set "LARP_SHADER_REPLACE=%~dp0bin\shader-replace"
 
-rem Retain the 6 GB preset, DLSS Performance and the original output size.
-set LARP_RESOLUTION=1664x936
+rem DLSS Performance at 1080p output with the 6 GB texture budget.
+set LARP_RESOLUTION=1920x1080
 set LARP_DISPLAY_MODE=borderless
 set LARP_BORDERLESS_EXACT=1
 set LARP_UPSCALER=dlss
 set LARP_UPSCALER_SCALE=0.50
 set LARP_DLSS_PRESET=M
-set LARP_SHARPENING=0.2
+set LARP_SHARPENING=0.3
 set LARP_FORCE_AF=16
 set LARP_TIER_A_TUNE=1
 set LARP_UI_HALF=1
@@ -56,7 +56,15 @@ set LARP_XMA_PRIORITY=1
 set LARP_DSTORAGE_CACHE_GB=6
 set LARP_DSTORAGE_STAGING_MB=32
 set LARP_DSTORAGE_WORKERS=4
+rem Honor the launcher's saved button choice. Only use known literal values.
 set LARP_PROMPTS=xbox
+if exist "launcher-config.ini" for %%P in (auto xbox playstation keys) do (
+    "%SystemRoot%\System32\findstr.exe" /i /r /x /c:" *prompts *= *%%P *" "launcher-config.ini" >nul && set "LARP_PROMPTS=%%P"
+)
+if /i "%LARP_PROMPTS%"=="xbox" (
+    set LARP_CONTROLS=pad
+    set LARP_MAP_MOUSE=0
+)
 set LARP_DS_HAPTICS=0
 set LARP_DS_TRIGGERS=0
 set LARP_DUALSENSE=0
@@ -78,7 +86,7 @@ if not errorlevel 1 (
 )
 if not exist logs mkdir logs
 set "log=logs\chapter3-!RANDOM!-!RANDOM!.log"
-echo Series S ^| 1664x936 ^| 30 FPS target ^| Frame generation off
+echo Series S ^| 1920x1080 ^| 30 FPS target ^| Frame generation off
 echo Keep this window open until you exit the game. Log: !log!
 "!runtime!" run "!LARP_GAME_DIR!\game_scarlett_master.exe" --console series-s --execute -- -skipToIIS >"!log!" 2>&1
 if not errorlevel 1 exit /b 0

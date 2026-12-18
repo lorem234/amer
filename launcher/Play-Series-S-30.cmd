@@ -57,7 +57,15 @@ for /f %%G in ('%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoP
     if %%G GEQ 14 set LARP_DSTORAGE_CACHE_GB=6
     if %%G GEQ 22 set LARP_DSTORAGE_CACHE_GB=12
 )
+rem Honor the launcher's saved button choice. Only use known literal values.
 set LARP_PROMPTS=xbox
+if exist "launcher-config.ini" for %%P in (auto xbox playstation keys) do (
+    "%SystemRoot%\System32\findstr.exe" /i /r /x /c:" *prompts *= *%%P *" "launcher-config.ini" >nul && set "LARP_PROMPTS=%%P"
+)
+if /i "%LARP_PROMPTS%"=="xbox" (
+    set LARP_CONTROLS=pad
+    set LARP_MAP_MOUSE=0
+)
 set LARP_DUALSENSE=0
 set LARP_DS_TRIGGERS=0
 set LARP_DS_HAPTICS=0

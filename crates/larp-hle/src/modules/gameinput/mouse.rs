@@ -2163,6 +2163,9 @@ pub fn vehicle_auto_center() -> bool {
 /// `LARP_KEYBOARD_DRIVING`; on by default in Classic PC). `crate::vehicle::keyboard_driving`
 /// says whether it is on.
 pub fn keyboard_driving_wanted() -> bool {
+    if controls_mode() == ControlsMode::Pad {
+        return false;
+    }
     let _ = load_config();
     KEYBOARD_DRIVING.load(Ordering::Relaxed)
 }
@@ -2661,6 +2664,38 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
 }
 
+// A stationary pointer may not receive WM_SETCURSOR when the game gains
+// focus. Check that the pointer actually belongs to this window first.
+#[cfg(windows)]
+fn hide_focused_client_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    let mut point = POINT::default();
+    let mut rect = RECT::default();
+    unsafe {
+        if wm::GetCursorPos(&mut point) != 0
+            && wm::WindowFromPoint(point) == hwnd
+            && ScreenToClient(hwnd, &mut point) != 0
+            && wm::GetClientRect(hwnd, &mut rect) != 0
+            && (rect.left..rect.right).contains(&point.x)
+            && (rect.top..rect.bottom).contains(&point.y)
+        {
+            wm::SetCursor(std::ptr::null_mut());
+        }
+    }
+}
+
+// Consume client input only. Leave system keys (Alt+Tab, Alt+F4), window
+// management and DefWindowProc's WM_INPUT cleanup to Windows.
+#[cfg(windows)]
+fn pad_blocks_message(message: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    matches!(message, wm::WM_KEYDOWN | wm::WM_KEYUP | wm::WM_CHAR | wm::WM_DEADCHAR
+        | wm::WM_MOUSEMOVE..=wm::WM_MOUSEHWHEEL)
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -2688,6 +2723,12 @@ pub fn handle_window_message(
         if should_hide_pad_cursor(message, lparam, foreground) {
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return true;
+        }
+        if controls_mode() == ControlsMode::Pad {
+            if foreground && message == wm::WM_SETFOCUS {
+                hide_focused_client_cursor(hwnd);
+            }
+            return pad_blocks_message(message);
         }
         return false;
     }
@@ -3609,6 +3650,20 @@ mod tests {
     use super::*;
 
     static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    #[cfg(windows)]
+    fn pad_blocks_game_input_and_leaves_windows_shortcuts_alone() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        for msg in [wm::WM_KEYDOWN, wm::WM_KEYUP, wm::WM_CHAR, wm::WM_MOUSEMOVE,
+                    wm::WM_LBUTTONDOWN, wm::WM_XBUTTONUP, wm::WM_MOUSEWHEEL, wm::WM_MOUSEHWHEEL] {
+            assert!(pad_blocks_message(msg));
+        }
+        for msg in [wm::WM_SYSKEYDOWN, wm::WM_SYSCOMMAND, wm::WM_NCLBUTTONDOWN,
+                    wm::WM_KILLFOCUS, wm::WM_INPUT, wm::WM_SETCURSOR] {
+            assert!(!pad_blocks_message(msg));
+        }
+    }
 
     #[test]
     #[cfg(windows)]

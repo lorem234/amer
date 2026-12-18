@@ -38,6 +38,8 @@ jobs:
       - name: Test weather transitions, season synchronization and hook rollback
         run: |
           cargo test --locked -p larp --bin larp -- weather::tests::
+      - name: Test controller-only mode and cursor scope
+        run: cargo test --locked -p larp-hle --lib -- idle_or_disconnected_pads gamepad_cursor_hides_only_over_foreground_client_area pad_blocks_game_input
       - name: Test command list scheduling, pacing, render barriers and caches
         run: |
           cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests:: frame::tests:: texture_at_cache_tests:: sendprep::tests:: thin::adapt::tests:: thin::priority_tests::
@@ -117,11 +119,31 @@ jobs:
           Copy-Item launcher/Play-Chapter-3.cmd $dir
           $profileSettings = & "$dir/Play-Chapter-3.cmd" --check
           if ($LASTEXITCODE -ne 0 -or $profileSettings -notcontains 'Runtime: bin\larp-loren.exe' -or
-              $profileSettings -notcontains 'LARP_RESOLUTION=1664x936' -or
+              $profileSettings -notcontains 'LARP_RESOLUTION=1920x1080' -or
+              $profileSettings -notcontains 'LARP_SHARPENING=0.3' -or $profileSettings -notcontains 'LARP_FRAME_RATE=30' -or
+              $profileSettings -notcontains 'LARP_UPSCALER_SCALE=0.50' -or
               $profileSettings -notcontains 'LARP_CORES=free' -or $profileSettings -notcontains 'LARP_THIN_THREADS=4' -or
               $profileSettings -notcontains 'LARP_FRAME_GENERATION=off' -or
               $profileSettings -notcontains 'LARP_SEND_AS_PREPARED=1' -or $profileSettings -notcontains 'LARP_WEATHER=off' -or
               $profileSettings -notcontains "LARP_DATA_DIR=$dir\data") { throw 'Chapter 3 profile mismatch' }
+          $inputMethod = $type.GetMethod('ApplyInputMode', [Reflection.BindingFlags]'NonPublic, Static')
+          foreach ($choice in 'auto','xbox') {
+            $inputVars = [Collections.Generic.Dictionary[string,string]]::new()
+            $inputMethod.Invoke($null, [object[]]@($inputVars,$choice))
+            Set-Content -Encoding ASCII "$dir/launcher-config.ini" "prompts = $choice"
+            foreach ($shortcut in 'Play-Chapter-3.cmd','Play-Series-S-30.cmd') {
+              $settings = & "$dir/$shortcut" --check
+              if ($LASTEXITCODE -ne 0 -or $settings -notcontains "LARP_PROMPTS=$choice" -or
+                  $inputVars['LARP_PROMPTS'] -ne $choice) { throw "Missing prompt selection for $shortcut" }
+              if ($choice -eq 'xbox') {
+                if ($settings -notcontains 'LARP_CONTROLS=pad' -or $settings -notcontains 'LARP_MAP_MOUSE=0' -or
+                    $inputVars['LARP_CONTROLS'] -ne 'pad' -or $inputVars['LARP_MAP_MOUSE'] -ne '0') { throw 'Xbox input mismatch' }
+              } elseif (($settings -match '^LARP_(CONTROLS|MAP_MOUSE)=') -or
+                        $inputVars.ContainsKey('LARP_CONTROLS') -or $inputVars.ContainsKey('LARP_MAP_MOUSE')) {
+                throw 'Auto should leave the input settings alone'
+              }
+            }
+          }
       - name: Use the repository Rust toolchain
         run: rustc -Vv
       - name: Build runtime

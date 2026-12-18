@@ -50,7 +50,7 @@ const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 93] = [
+const RUNTIME_ONLY: [&str; 95] = [
     "LARP_DEFER_LISTS",
     "LARP_THIN_THREADS",
     "LARP_SERIES_S_30",
@@ -118,6 +118,8 @@ const RUNTIME_ONLY: [&str; 93] = [
     "LARP_RESOLUTION",
     "LARP_SEND_AS_PREPARED",
     "LARP_PROMPTS",
+    "LARP_CONTROLS",
+    "LARP_MAP_MOUSE",
     "LARP_DUALSENSE",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
@@ -761,6 +763,8 @@ mod tests {
             ("LARP_THIN_THREADS", "4"),
             ("LARP_THIN_EARLY_PRIORITY", "1"),
             ("LARP_TEXTURE_AT_CACHE", "1"),
+            ("LARP_CONTROLS", "pad"),
+            ("LARP_MAP_MOUSE", "0"),
             ("LARP_PIPELINE_CACHE_DIR", "cache/pipelines"),
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_TIER_A_TUNE", "1"),

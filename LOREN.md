@@ -18,7 +18,11 @@ For optional No-RT or Legacy mode, name the separate copy of the stock legacy ex
 
 With an NVIDIA RTX GPU, the Standard runtime, ray tracing and DLSS installed, choose **Series S 30 FPS** on the Play tab once setup is ready. The normal **Play** button still launches your saved configuration. Both buttons use the same Loren saves and caches.
 
-For a direct launch, double-click **Play-Series-S-30.cmd** next to **AmerLoren.exe**. This uses fullscreen and Xbox prompts and skips the intro. Leave its console window open while playing. It writes a separate `logs\series-s-*.log`. Run `Play-Series-S-30.cmd --check` to print the settings without starting the game. A correct launch shows `LARP_SERIES_S_30=1`, `LARP_RESOLUTION=1920x1080` and `LARP_FRAME_GENERATION=off`. Selecting Series S as the console under normal Play alone does not activate these overrides.
+For a direct launch, double-click **Play-Series-S-30.cmd** next to **AmerLoren.exe**. This uses fullscreen and skips the intro. Leave its console window open while playing. It writes a separate `logs\series-s-*.log`. Run `Play-Series-S-30.cmd --check` to print the settings without starting the game. A correct launch shows `LARP_SERIES_S_30=1`, `LARP_RESOLUTION=1920x1080` and `LARP_FRAME_GENERATION=off`. Selecting Series S as the console under normal Play alone does not activate these overrides.
+
+## Controller input
+
+Select **Button Prompts → Xbox** in **AmerLoren.exe** for controller-only play. Loren ignores keyboard and mouse gameplay input from startup, including when the pad is idle or disconnected. The Windows pointer stays hidden over the active game area, including the map. Windows shortcuts still work. Select **Auto** and relaunch for mixed input. Both direct shortcuts read the saved launcher choice and default to Xbox if it is missing.
 
 * The preset requests a 30 FPS cap with frame generation and Reflex off. DLSS Performance (0.50 scale, preset M) reconstructs a 1920×1080 output. The internal resolution is lower than the console's usual render scale.
 * The title supplies its Series S lighting, shadows, mip bias and draw distances. The preset skips custom engine quality overrides, including the flicker and road adjustments below, for this launch. Regular Play retains them.
@@ -31,7 +35,7 @@ Compare the same drive for two minutes after loading. For the direct launch chec
 
 Run **Play-Chapter-3.cmd** beside the launcher on an i5-12450H and RTX 4050 Laptop GPU. The shortcut uses the existing standard runtime, saves and cache in that folder. It also works in a separate stock AMER 5.2.8.1 installation. The stock runtime does not gain Loren's weather hooks. Use the usual launcher to return to your saved settings.
 
-The profile keeps Series S, 1664×936 borderless output, DLSS Performance with preset M, the 6 GB texture settings and a 30 FPS target. It disables frame generation and Reflex, lets Windows schedule across all cores, and uses four translation workers with adaptive command list scheduling. The GPU can start ready work while the CPU prepares the rest. Turning off generated frames can reduce displayed FPS even if the game renders real frames faster.
+The profile targets 30 FPS at 1920×1080 borderless output using Series S, DLSS Performance preset M (roughly 960×540 internal), 0.3 sharpening and the 6 GB texture settings. It disables frame generation and Reflex, lets Windows schedule across all cores, and uses four translation workers with adaptive command list scheduling. The GPU can start ready work while the CPU prepares the rest. CPU-heavy scenes can still drop below 30 FPS.
 
 To compare, drive the same route from the same save for two minutes with each launch method. Compare the gameplay samples in `logs\play.log` and the new `logs\chapter3-*.log` at similar draw counts. Look for higher rendered FPS and a lower 95th percentile time between presents. Ignore loading screens and the first cache rebuild. Run `Play-Chapter-3.cmd --check` to inspect the settings without launching.
 
