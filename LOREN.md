@@ -1,6 +1,6 @@
 # AMER Loren
 
-This branch builds a separate Windows x64 edition of AMER 5.2.5. Keep this build in its own folder.
+This branch builds a separate Windows x64 edition of AMER 5.2.8.1. Keep this build in its own folder.
 
 1. Close both launchers and the game. Create a new folder outside the checkout and the original installation. Copy the original `bin`, `cache`, `data`, `mods`, `game-dir.txt` and `launcher-config.ini` into it as independent files. Exclude the original `bin\larp.exe` and launcher. Keep the original game directory as the source of game files.
 2. Download **AMER-Loren-Win64** from a successful [Windows workflow run](https://github.com/lorem234/amer/actions/workflows/loren.yml). Extract it in the new folder. Run **AmerLoren.exe** with **Standard** mode and ray tracing on. On NVIDIA, a first-start prompt may offer to set the shader heap for the new executable.

@@ -44,7 +44,7 @@ jobs:
     timeout-minutes: 60
     env:
       RUSTFLAGS: -C target-cpu=x86-64-v3
-      LARP_BUILD: 5.2.5-loren
+      LARP_BUILD: 5.2.8.1-loren
       LARP_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v5
@@ -134,7 +134,7 @@ jobs:
           Copy-Item "$root/bin/larp-loren.exe" dist/bin/
           Copy-Item CREDITS.md,LICENSE,LOREN.md,launcher/Play-Series-S-30.cmd dist/
           Get-FileHash dist/AmerLoren.exe,dist/bin/larp-loren.exe | Format-List
-      # This is an overlay for a separate v5.2.5 runtime directory. Keep
+      # This is an overlay for a separate v5.2.8.1 runtime directory. Keep
       # its original replacement shaders and third-party DLLs byte-for-byte.
       - uses: actions/upload-artifact@v6
         with:

@@ -50,10 +50,9 @@ const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 81] = [
+const RUNTIME_ONLY: [&str; 92] = [
     "LARP_DEFER_LISTS",
     "LARP_THIN_THREADS",
-    "LARP_THIN_EARLY_PRIORITY",
     "LARP_SERIES_S_30",
     "LARP_TEXTURE_AT_CACHE",
     "LARP_WEATHER_FIX",
@@ -75,6 +74,7 @@ const RUNTIME_ONLY: [&str; 81] = [
     "LARP_CORES",
     "LARP_COMMITTED_RT_PLACED_TEST",
     "LARP_REFLEX",
+    "LARP_REFLEX_WITH_XEFG",
     "LARP_CLZERO_PATCH",
     "LARP_PONGO_RT_TUNE",
     "LARP_TIER_A_TUNE",
@@ -136,6 +136,17 @@ const RUNTIME_ONLY: [&str; 81] = [
     "LARP_RENDER_SCALE",
     "LARP_FG_TURN_RESET",
     "LARP_SECONDARY_BIAS",
+    "LARP_XESS_FG",
+    "LARP_XESS_JITTER",
+    "LARP_THIN_EARLY_PRIORITY",
+    "LARP_DESCRIPTOR_STRIPES",
+    "LARP_FAST_HEAP_TABLES",
+    "LARP_OPT_COPY_BATCH",
+    "LARP_OPT_VIEW_MIRROR",
+    "LARP_OPT_LIST_REUSE",
+    "LARP_OPT_RELEASE_HELD",
+    "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+    "LARP_RT_FAST_TRACE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_AUDIO_", "LARP_XMA_"];
@@ -148,7 +159,7 @@ const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_AU
 /// with its own rules). Not
 /// `LARP_SHADER_REPLACE`, whose replacements a description is made from, nor
 /// `LARP_GAME_DIR`, the title itself.
-const PLACES: [&str; 12] = [
+const PLACES: [&str; 13] = [
     "LARP_PIPELINE_CACHE_DIR",
     "LARP_DATA_DIR",
     "LARP_CACHE_DIR",
@@ -158,6 +169,7 @@ const PLACES: [&str; 12] = [
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
     "LARP_DITTOSR_PATH",
+    "LARP_XESS_PATH",
     "LARP_STREAMLINE_DIR",
     "LARP_SDL_PATH",
     "LARP_MFG_UNLOCKER_DLL",

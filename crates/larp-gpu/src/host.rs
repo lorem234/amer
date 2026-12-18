@@ -3980,7 +3980,8 @@ fn create() -> windows::core::Result<Host> {
         }
         // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
-        if crate::slfg::backend_streamline() {
+        // Skipped when Intel XeSS FG owns the swap chain.
+        if !crate::xefg::on() && crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
         tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
@@ -4018,7 +4019,7 @@ fn create() -> windows::core::Result<Host> {
             .flatten();
         // With Streamline's frame generation the direct queue is made through
         // its device proxy (the native queue behind it is ours to submit on).
-        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
+        let queue: ID3D12CommandQueue = match (!crate::xefg::on()).then(|| crate::slfg::device_made(&device)).flatten() {
             Some(queue) => queue,
             None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -10218,8 +10219,13 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
-        crate::submitzones::DRAIN_MIRRORS[0].fetch_add(drained.mirrors.len() as u64, Ordering::Relaxed);
-        mirror_aside(drained.mirrors);
+        let mut mirrors = drained.mirrors;
+        if mirrors.len() > 1 {
+            mirrors.sort_unstable();
+            mirrors.dedup();
+        }
+        crate::submitzones::DRAIN_MIRRORS[0].fetch_add(mirrors.len() as u64, Ordering::Relaxed);
+        mirror_aside(mirrors);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -12988,9 +12994,6 @@ impl Host {
         // Async static BLAS compaction (`crate::rt`): shrinks prebuilt slab
         // BLASes by ~50% on the graphics queue ahead of this submission.
         self.rt_compact(this_submission, Some(&mut pre_lists));
-        // The slots the drain's events wrote, made aside meanwhile: before
-        // anything reads what the lists show.
-        mirrors_made();
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown, &mut pending_copyback);
@@ -13049,6 +13052,9 @@ impl Host {
         } else {
             None
         };
+        // Wait for the drain's descriptor mirror slots only after CardBefore
+        // and Touch::of finish, maximizing parallel overlap before Execute.
+        mirrors_made();
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -15301,7 +15307,7 @@ impl HostList {
         // out of `Kind::Card` so permanent 64 KiB indirect buffers never pin
         // ephemeral 32 MiB frame-scratch heaps from emptying.
         let host = host()?;
-        let buffer = host.uav_buffer(Pool::Bind, alloc)?;
+        let buffer = host.uav_buffer_enhanced(Pool::Bind, alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -16567,7 +16573,7 @@ const BUFFERS: u32 = 3;
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
 /// frame generation owns it (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if !crate::xefg::on() && crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -17300,7 +17306,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        let text = format!(" | AMER {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -19404,10 +19410,12 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        // Streamline's frame generation (`crate::slfg`): the swap chain is
-        // its own and generates at our present; larp's own stays out.
-        let streamline = crate::slfg::live();
+        // Streamline's (`crate::slfg`) and XeSS's (`crate::xefg`) frame generation:
+        // their swap chain generates at our present; larp's own stays out.
+        let xefg = crate::xefg::presents();
+        let streamline = !xefg && crate::slfg::live();
         if !streamline
+            && !xefg
             && crate::dlssfg::present(
                 self,
                 &p.swap_chain,
@@ -19483,6 +19491,19 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
+            let mut xefg_lease = None;
+            if xefg {
+                let hudless_state = if whole {
+                    D3D12_RESOURCE_STATE_COPY_SOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                };
+                if let Some((inputs, lease)) = crate::xefg::tag(list, texture, hudless_state, [own.0, own.1]) {
+                    copy.hold(Box::new(inputs));
+                    xefg_lease = Some(lease);
+                }
+            }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
@@ -19535,6 +19556,13 @@ impl Host {
                     0
                 }
             };
+            if xefg {
+                let g_val = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+                if let Some(lease) = xefg_lease {
+                    lease.retire(&self.fences[crate::queues::GRAPHICS], g_val);
+                }
+                crate::dlssfg::note_xefg_frame_fence(&self.fences[crate::queues::GRAPHICS], g_val);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -19550,6 +19578,9 @@ impl Host {
                 crate::reflex::mark_present_start(reflex_frame);
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                }
+                if xefg {
+                    crate::xefg::before_present();
                 }
                 // On the present queue: in this present's turn, until the
                 // signal behind it.
@@ -19568,6 +19599,9 @@ impl Host {
                 presented(p.swap_chain.Present(0, present_flags()));
                 if let Some(turn) = turn {
                     turn.presented();
+                }
+                if xefg {
+                    crate::xefg::after_present();
                 }
                 if streamline {
                     crate::slfg::after_present();
@@ -19671,27 +19705,33 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            // With Streamline's frame generation: through its factory proxy
-            // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
-                Some(Ok(swap_chain)) => {
-                    crate::slfg::swap_chain_made(true, None);
-                    swap_chain
-                }
-                Some(Err(e)) => {
-                    crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
-                }
-                // On a queue of its own if it can be (`crate::present_queue`).
-                None => {
-                    let queue = crate::present_queue::make(&self.device, self.is_discrete_nvidia())
-                        .map_or(&self.queues[crate::queues::GRAPHICS], |own| own.queue());
-                    factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
+            // Intel's XeSS frame generation swap chain when requested (`LARP_XESS_FG=2..4`),
+            // otherwise Streamline's factory proxy, else a plain swap chain.
+            let swap_chain = if let Some(intel) =
+                crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
+            {
+                intel
+            } else {
+                let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                });
+                match proxied {
+                    Some(Ok(swap_chain)) => {
+                        crate::slfg::swap_chain_made(true, None);
+                        swap_chain
+                    }
+                    Some(Err(e)) => {
+                        crate::slfg::swap_chain_made(false, Some(&e));
+                        factory
+                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?
+                    }
+                    // On a queue of its own if it can be (`crate::present_queue`).
+                    None => {
+                        let queue = crate::present_queue::make(&self.device, self.is_discrete_nvidia())
+                            .map_or(&self.queues[crate::queues::GRAPHICS], |own| own.queue());
+                        factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
+                    }
                 }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
@@ -20432,6 +20472,61 @@ impl Host {
             }),
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
+                None
+            }
+        }
+    }
+
+    /// A device-local UAV buffer created via `ID3D12Device10::CreateCommittedResource3`
+    /// (`D3D12_BARRIER_LAYOUT_UNDEFINED`) so Enhanced Buffer Barriers
+    /// (`D3D12_BARRIER_TYPE_BUFFER`) stay in the same barrier model without
+    /// mixing legacy `CreateCommittedResource` state tracking. Falls back to
+    /// [`Host::uav_buffer`] if `ID3D12Device10` is unavailable.
+    #[track_caller]
+    pub(crate) fn uav_buffer_enhanced(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        let Ok(device) = self.device.cast::<ID3D12Device10>() else {
+            return self.uav_buffer(pool, size);
+        };
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of an Enhanced-Barriers device-local buffer.
+        let made = unsafe {
+            device.CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                None,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer.inspect(|b| {
+                crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                note_buffer("unordered access (enhanced)", b, size);
+            }),
+            Err(e) => {
+                tracing::warn!(error = %e, size, "host buffers: no enhanced unordered-access buffer");
                 None
             }
         }
