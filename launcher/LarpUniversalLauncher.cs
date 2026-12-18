@@ -3246,6 +3246,7 @@ namespace AmerLauncher
 
         internal static void ApplyScheduling(Dictionary<string, string> env, int processors, string cpu)
         {
+            env.Remove("LARP_SUBMIT_AHEAD");
             env["LARP_TEXTURE_AT_CACHE"] = "1";
             env["LARP_SEND_AS_PREPARED"] = "1";
             env["LARP_DEFER_LISTS"] = "auto";
@@ -3285,6 +3286,27 @@ namespace AmerLauncher
                 EffectiveFgBackend() == "dlss" && HasDlssFg();
         }
 
+        // Both Play and the preset can reach this path. Keep saved visual
+        // settings and editable F10 rows intact on normal Play.
+        internal static void ApplySeriesS2xScheduling(Dictionary<string, string> env, int processors, string cpu)
+        {
+            if (processors != 12 || !cpu.EndsWith("GenuineIntel", StringComparison.OrdinalIgnoreCase)) return;
+            if (env["LARP_RESOLUTION"] != "1920x1080" || env["LARP_FRAME_RATE"] != "30" ||
+                env["LARP_UPSCALER"] != "dlss" || env["LARP_FRAME_GENERATION"] != "2x" ||
+                !env.ContainsKey("LARP_FRAME_GENERATOR") || env["LARP_FRAME_GENERATOR"] != "dlss") return;
+
+            // Record directly instead of serializing commands and replaying
+            // them on the same game threads. Offload ordered queue submission.
+            env["LARP_CORES"] = "fast";
+            env["LARP_DEFER_LISTS"] = "0";
+            env.Remove("LARP_THIN_THREADS");
+            env.Remove("LARP_THIN_EARLY_PRIORITY");
+            env["LARP_SEND_AS_PREPARED"] = "0";
+            env["LARP_SUBMIT_AHEAD"] = "1";
+            // The runtime checks both adapter memory and output dimensions.
+            env["LARP_UI_HALF"] = "1";
+        }
+
         internal static void ApplySeriesSLauncher(Dictionary<string, string> env, bool generate, string reflex, int processors, string cpu)
         {
             ApplySeriesS30(env);
@@ -3292,10 +3314,7 @@ namespace AmerLauncher
             env["LARP_FRAME_GENERATION"] = "2x";
             env["LARP_FRAME_GENERATOR"] = "dlss";
             env["LARP_REFLEX"] = reflex;
-            // Prioritize game and recording threads on hybrid laptop CPUs.
-            // The runtime checks the actual core topology before binding.
-            if (processors == 12 && cpu.EndsWith("GenuineIntel", StringComparison.OrdinalIgnoreCase))
-                env["LARP_CORES"] = "fast";
+            ApplySeriesS2xScheduling(env, processors, cpu);
         }
 
         private void LaunchGame(bool precompile, bool seriesS30 = false)
@@ -3618,7 +3637,12 @@ namespace AmerLauncher
                 env["LARP_LAUNCHER_F10"] = _cfg.AfterLaunch == "close" && !_cfg.Force60Hz ? "1" : "managed";
                 string cpu = Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER") ?? "";
                 if (seriesS30) ApplySeriesSLauncher(env, seriesSFg, effReflex, _logicalCores, cpu);
-                else ApplyScheduling(env, _logicalCores, cpu);
+                else
+                {
+                    ApplyScheduling(env, _logicalCores, cpu);
+                    if (effMode == "Standard" && effVram == "Off" && _cfg.Console == "series-s" && SeriesSUsesDlssFg())
+                        ApplySeriesS2xScheduling(env, _logicalCores, cpu);
+                }
             }
             args.Add("run");
             args.Add("\"" + gameExe + "\"");

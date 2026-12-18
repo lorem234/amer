@@ -17274,7 +17274,7 @@ impl Meter {
                 larp_core::runinfo::set("card memory", line.trim_start());
                 tracing::info!("{line}");
             }
-            crate::reflex::line();
+            crate::reflex::line(line_frames);
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
@@ -17870,16 +17870,20 @@ mod meter_tests {
             assert!(!on.iter().any(|l| l.starts_with("  Reflex")), "{on:#?}");
             // Off: sleeps counted all the same are not said,
             crate::reflex::testing::slept(3_000);
+            crate::dlssfg::note_fence_wait(2_000);
+            crate::dlssfg::note_fence_wait(4_000);
             second(&mut meter, hwnd, 10, Duration::from_secs(5));
             let off = texts(&std::mem::take(&mut *lines.lock().unwrap()));
             from_the_frame_line(&off);
             assert!(!off.iter().any(|l| l.contains("Reflex")), "{off:#?}");
+            assert!(off.iter().any(|l| l.contains("FG fence cap: 2 waits before a game tick, 3.0 ms on average")), "{off:#?}");
             // nor once it is on again: they are not of the time since
             // the last line.
             let _on = crate::reflex::testing::On::new();
             second(&mut meter, hwnd, 10, Duration::from_secs(5));
         });
         let lines = texts(&lines.lock().unwrap());
+        assert!(!lines.iter().any(|l| l.contains("FG fence cap:")), "{lines:#?}");
         let counted = line(&lines, "Reflex since the last line: ");
         assert!(
             counted.contains("0 sleeps before a game tick, 0.0 ms on average, the longest 0.0 ms;"),

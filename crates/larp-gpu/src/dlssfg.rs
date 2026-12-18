@@ -1990,7 +1990,10 @@ pub(crate) fn wait_previous_frame() {
             }
         }
     });
-    let us = before.elapsed().as_micros() as u64;
+    note_fence_wait(before.elapsed().as_micros() as u64);
+}
+
+pub(crate) fn note_fence_wait(us: u64) {
     FENCE_CAP_WAITS.fetch_add(1, Relaxed);
     FENCE_CAP_US.fetch_add(us, Relaxed);
 }

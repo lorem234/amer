@@ -579,7 +579,18 @@ pub(crate) fn mark_oob_present_end(frame: u64) {
 /// on, right after the frame line (`crate::host`'s meter): the sleeps for a
 /// release build too, indented as that line's continuation, where there
 /// were any (none with `LARP_REFLEX_SLEEP=0` or without a game tick).
-pub(crate) fn line() {
+pub(crate) fn line(frames: f64) {
+    // tick_begin also waits on the graphics fence when Reflex is off.
+    // Report the cost across *all* rendered frames in this interval.
+    let (cap_waits, cap_us) = crate::dlssfg::take_fence_cap_stats();
+    if cap_waits != 0 {
+        tracing::info!(
+            "  FG fence cap: {} waits before a game tick, {:.1} ms on average, {:.2} ms per rendered frame",
+            cap_waits,
+            cap_us as f64 / 1e3 / cap_waits as f64,
+            cap_us as f64 / 1e3 / frames.max(1.0),
+        );
+    }
     // Taken while the mode is off too: sleeps from before it went off are
     // not of the time since the last line once it is on again.
     let sleeps = SLEEPS.swap(0, Relaxed);
@@ -594,14 +605,6 @@ pub(crate) fn line() {
             sleeps,
             slept as f64 / 1e3 / sleeps as f64,
             longest as f64 / 1e3,
-        );
-    }
-    let (cap_waits, cap_us) = crate::dlssfg::take_fence_cap_stats();
-    if cap_waits != 0 {
-        tracing::info!(
-            "  FG fence cap: {} waits before a game tick, {:.1} ms on average",
-            cap_waits,
-            cap_us as f64 / 1e3 / cap_waits as f64,
         );
     }
     tracing::debug!(

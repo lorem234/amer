@@ -380,7 +380,7 @@ fn submit_cut(this: This, lists: &[This]) {
 pub(crate) struct Ahead {
     queue: usize,
     to: usize,
-    head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    head: Option<(Vec<crate::list::Detached>, Vec<usize>)>,
     tail: crate::list::Parts,
     lists: usize,
 }
@@ -392,7 +392,8 @@ unsafe impl Send for Ahead {}
 impl Ahead {
     fn take(this: This, lists: &[This]) -> Ahead {
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
-        let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
+        // The prefix is detached as one batch, even for a long list array.
+        let head = (cut > 0).then(|| crate::list::detach(&lists[..cut]));
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
         Ahead {
             queue: this as usize,
@@ -412,25 +413,21 @@ impl Ahead {
         let Some(host) = crate::host::host() else {
             return;
         };
-        let (now, behind) = if lock(&queue(this).held).is_empty() {
-            (self.head, Vec::new())
-        } else {
-            (Vec::new(), self.head)
-        };
-        for (taken, order) in now {
+        let mut behind = self.head;
+        let run_now = behind.is_some() && lock(&queue(this).held).is_empty();
+        if run_now && let Some((taken, order)) = behind.take() {
             host.execute_late(taken, order, self.to, [0; 2]);
         }
-        let mut pushed = false;
-        {
+        // No second lock on the common path without memory waits.
+        let pushed = behind.is_some() || !self.tail.is_empty();
+        if pushed {
             let mut held = lock(&queue(this).held);
-            for (taken, order) in behind {
+            if let Some((taken, order)) = behind {
                 held.push(Held::Run(taken, order, [0; 2]));
-                pushed = true;
             }
             for (waits, taken, order) in self.tail {
                 held.extend(waits.into_iter().map(Held::Value));
                 held.push(Held::Run(taken, order, [0; 2]));
-                pushed = true;
             }
         }
         if pushed {
