@@ -36,7 +36,8 @@ jobs:
       - name: Test weather hooks and Series S visual defaults
         run: cargo test --locked -p larp-game --lib -- weather_hook_table_is_consistent series_s_30_keeps_personal_settings
       - name: Test weather transitions, season synchronization and hook rollback
-        run: cargo test --locked -p larp --bin larp -- weather::tests::
+        run: |
+          cargo test --locked -p larp --bin larp -- weather::tests::
       - name: Test command list scheduling, pacing, render barriers and caches
         run: |
           cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests:: frame::tests:: texture_at_cache_tests:: sendprep::tests:: thin::adapt::tests:: thin::priority_tests::
