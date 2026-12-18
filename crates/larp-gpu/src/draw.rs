@@ -512,7 +512,7 @@ pub(crate) struct State {
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
     /// `allocate_upload`) since its reset.
-    upload_blocks: Vec<UploadBlock>,
+    upload_blocks: UploadBlocks<UploadCopy>,
     /// The host lists the recording was continued on (cuts at waits).
     part: u64,
     /// Vectors a bind fills and empties again ([`Scratch`]).
@@ -896,19 +896,11 @@ impl Scratch {
     }
 }
 
-/// Memory the list handed out for the CPU to write and the GPU to read at
-/// the same address, the list's until its reset: ours, from our heap, not
-/// title memory. A root view bound inside it shows the block's bytes as
-/// they are when the list is submitted, in the host list's upload memory;
-/// no copy of title memory is made for it.
-struct UploadBlock {
-    start: u64,
-    len: u64,
-    /// The block's bytes in the host list's upload memory: the buffer, the
-    /// offset there and the host GPU address. Made at the first bind, and
-    /// again after a cut (the part before keeps its own memory).
-    copy: Option<(ID3D12Resource, u64, u64)>,
-}
+use crate::upload_index::{UploadBlock, UploadBlocks};
+
+/// A block's bytes in this host list's upload memory, with the buffer kept
+/// alive until this list's state is reset or continues in a new host list.
+type UploadCopy = Option<(ID3D12Resource, u64, u64)>;
 
 /// Root views bound inside a list's upload block, and their bytes, since
 /// the last report.
@@ -2282,21 +2274,17 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
 /// shortcut: found again here, not taken from the list's slot.
 fn view_bias(
     roots: &[Root],
-    blocks: &[UploadBlock],
+    blocks: &UploadBlocks<UploadCopy>,
     slot: u8,
     find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
     };
-    if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
+    if blocks.get(address).is_some() {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| {
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-        ((s.gpu(address) - base) & 15) as u32
-    })
+    find(address).map_or(0, |s| (s.gpu_location(address).1 & 15) as u32)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -2958,7 +2946,7 @@ impl State {
         *own_cache_list = 0;
         own_table_cache.reuse();
         *tables_gone = false;
-        upload_blocks.reuse();
+        upload_blocks.reset(crate::host::KEEP_BYTES);
         *part = 0;
         scratch.clear();
         memo.clear();
@@ -2972,36 +2960,30 @@ impl State {
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
     /// `allocate_upload`).
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
-        if len > 0 {
-            self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
-        }
+        self.upload_blocks.push(at, len, None);
     }
 
-    /// Whether `address` lies in a block the list handed out.
-    fn in_upload_block(&self, address: u64) -> bool {
-        self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len)
-    }
-
-    /// For a root view at `address` inside a block the list handed out:
-    /// the buffer of `list`'s upload memory that holds the block's bytes,
-    /// the offset of `address` there, its host GPU address and the bytes
-    /// of the block from there on. The bytes are filled when the list is
-    /// submitted, once per block and host list.
-    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
+    /// Make a host copy at most once per block and host list, then reuse
+    /// its offset and GPU address. No new COM reference is needed to bind
+    /// either address: the block and the scratch arena both hold the buffer.
+    fn upload_view(
+        list: &HostList,
+        block: &mut UploadBlock<UploadCopy>,
+        address: u64,
+    ) -> Option<(u64, u64)> {
         if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
         }
-        let (buffer, offset, gpu) = block.copy.as_ref()?;
+        let (_, offset, gpu) = block.copy.as_ref()?;
         let into = address - block.start;
         #[cfg(feature = "diagnostics")]
         {
             UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
             UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
         }
-        Some((buffer.clone(), offset + into, gpu + into, block.len - into))
+        Some((offset + into, gpu + into))
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -3495,8 +3477,8 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
-        for block in &mut self.upload_blocks {
-            block.copy = None;
+        for copy in self.upload_blocks.copies_mut() {
+            *copy = None;
         }
         self.set_again(list);
     }
@@ -4183,8 +4165,10 @@ impl State {
                     // A constant buffer view inside a block the list handed
                     // out: the block's bytes (on 256 bytes of it only).
                     let block = self
-                        .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
+                        .upload_blocks
+                        .get_mut(address)
+                        .and_then(|block| Self::upload_view(list, block, address))
+                        .map(|(_, gpu)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
                         continue;
@@ -4297,9 +4281,7 @@ impl State {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let (_, offset) = s.gpu_location(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`larp_shader::emit::USER_VIEW_BIAS`).
@@ -4462,8 +4444,8 @@ impl State {
         if crate::shadow::in_null_page(address) {
             return None;
         }
-        let (gpu, offset) = if self.in_upload_block(address) {
-            let Some((_, offset, gpu, _)) = self.upload_view(list, address) else {
+        let (gpu, offset) = if let Some(block) = self.upload_blocks.get_mut(address) {
+            let Some((offset, gpu)) = Self::upload_view(list, block, address) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
@@ -4476,9 +4458,7 @@ impl State {
                 return None;
             };
             refresh_root_srv(list, &s, address, size, s.left(address));
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            s.gpu_location(address)
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -5215,10 +5195,8 @@ impl State {
         // A host copy at a title address: its buffer and the address's
         // offset there.
         let copy_at = |s: &crate::shadow::Shadow, address: u64| -> (ID3D12Resource, u64, String, u64) {
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let what = format!("copy {} {}", s.id(), s.placement());
-            (s.buffer.clone(), s.gpu(address) - base, what, s.left(address))
+            (s.buffer.clone(), s.gpu_location(address).1, what, s.left(address))
         };
         // A buffer view's host bytes: the copy the slot's making finds.
         let buffer_view = |view: &View| -> Option<(u64, u64, Host)> {
@@ -5246,10 +5224,7 @@ impl State {
                     notes.push(format!("{name} {address:#x}: a null address (a buffer of zeros)"));
                     continue;
                 }
-                let block = self
-                    .upload_blocks
-                    .iter()
-                    .find(|b| b.start <= address && address - b.start < b.len);
+                let block = self.upload_blocks.get(address);
                 let host: Host = match block {
                     // A view inside a block the list handed out: the
                     // block's bytes in the list's upload memory.

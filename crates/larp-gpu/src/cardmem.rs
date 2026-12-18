@@ -28,7 +28,7 @@
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
 //!   free space of the layer's heaps);
 //! - what can be placed in the PC's memory instead is placed there
-//!   ([`may_place`], asked when a copy is made);
+//!   ([`reserve_copy`], asked when a copy is made);
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
+use crate::memory_budget::CopyCharges;
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -149,24 +150,29 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    copies: CopyCharges,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0,
+    at: None,
+    figures: None,
+    heaps: 0,
+    copies: CopyCharges::new(),
+});
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
-fn look() -> (Option<Figures>, u64) {
+fn look() -> Option<std::sync::MutexGuard<'static, Look>> {
     // Before the look is kept: a later caller with a host gets its own.
-    let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
-    };
+    let host = crate::host::host_if_initialized()?;
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return Some(l);
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
@@ -175,19 +181,19 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.copies.refresh();
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    Some(l)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    look()?.figures
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -414,7 +420,10 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = figures().is_some_and(|f| effective_used(f) > f.target());
+    // One coherent frame sample. Computing effective use also queries
+    // D3D12MA and reads every host pool: do not repeat it for the pager.
+    let usage = figures().map(|f| (f, effective_used(f)));
+    let card_over = usage.is_some_and(|(f, used)| used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
@@ -437,7 +446,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     // Ceiling sits at `budget - 128 MiB` (above `target`) so elastic growth
     // absorbs dense scene/crowd bursts without triggering streaming refusal
     // storms (level=4 skin/NPC mip starvation) while staying clear of WDDM paging.
-    if let Some(f) = figures() {
+    if let Some((f, card_used)) = usage {
         // #4684: if local VRAM peaked over budget and later subsided >= 128 MiB
         // below budget, re-assert Critical residency on card heaps so WDDM VidMm
         // promotes any demoted heaps back into local VRAM.
@@ -455,7 +464,7 @@ pub(crate) fn pressure_tick(frame: u64) {
             }
         }
         let elastic_cap = elastic_cap_for(f, ASKED.load(Relaxed));
-        crate::pager::elastic_tick(effective_used(f), elastic_cap);
+        crate::pager::elastic_tick(card_used, elastic_cap);
     }
 }
 
@@ -573,24 +582,49 @@ pub(crate) fn over_target() -> bool {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    let Some(l) = look() else { return true };
+    let Some(f) = l.figures else { return true };
+    let (at_look, copies) = (l.heaps, l.copies.total());
+    drop(l);
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    bytes <= f.target().saturating_sub(f.used).saturating_sub(grown).saturating_sub(copies)
 }
 
-/// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
-pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+/// A temporary charge, not a GPU resource. Drop rolls back refused copies
+/// (including the per-pool cap); only successful allocations stay charged.
+#[must_use]
+pub(crate) struct CopyReservation {
+    bytes: u64,
+    made: bool,
+}
+
+impl CopyReservation {
+    pub(crate) fn commit(mut self) {
+        self.made = true;
     }
-    may
+}
+
+impl Drop for CopyReservation {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            l.copies.finish(self.bytes, self.made);
+        }
+    }
+}
+
+/// Optional local copies may use at most four fifths of the card budget.
+/// The sample, its refresh and reservation are one critical section. No
+/// driver allocation runs under this mutex. Without figures, allow as before.
+pub(crate) fn reserve_copy(bytes: u64) -> Option<CopyReservation> {
+    let Some(mut l) = look() else {
+        return Some(CopyReservation { bytes: 0, made: false });
+    };
+    let room = l.figures.map_or(u64::MAX, |f| (f.budget / 10 * 8).saturating_sub(f.used));
+    if !l.copies.reserve(bytes, room) {
+        return None;
+    }
+    Some(CopyReservation { bytes, made: false })
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -619,9 +653,6 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;

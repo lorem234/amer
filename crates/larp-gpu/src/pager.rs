@@ -754,8 +754,8 @@ impl State {
 
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
-    /// unless it stands at the budget.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
+    /// unless that would spend the space reserved for this map's blocks.
+    fn slots(&mut self, t: &Locked, n: u32, gpu: bool, blocks: u64) -> Option<usize> {
         if n <= 15 {
             let found = (n as usize..=16)
                 .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
@@ -769,7 +769,10 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
-        if t.used() == t.budget() {
+        // Existing slots above cost no new page. The initial estimate
+        // packs CPU and GPU slots together, but real pages are separate.
+        if !crate::memory_budget::page_fits(t.used(), t.budget(), blocks, PAGE as u64) {
+            t.starve();
             refuse(REFUSED_BUDGET, asked);
             return None;
         }
@@ -1141,14 +1144,15 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let (mut slots, mut blocks) = (0u32, 0u64);
     for i in 0..count {
         let s = size(i);
-        if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
+        if s < BIG {
+            // A 61,441-byte chunk takes 16 slots, not a deferred block.
+            slots += slots_for(s) * SLOT as u32;
         } else {
-            blocks = blocks.wrapping_add(round64k(s));
+            blocks = blocks.saturating_add(round64k(s));
         }
     }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    let total = blocks.saturating_add(round64k(u64::from(slots)));
+    if total > t.budget().saturating_sub(t.used()) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         drop(t);
@@ -1165,7 +1169,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu)
+            st.slots(&t, slots_for(s), gpu, blocks)
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
@@ -1509,6 +1513,11 @@ pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
         return None;
     }
     let l = Locked::take();
+    // The unlocked frame sample is only a hint. A hand-out can arrive
+    // while we wait for the lock; never shrink below live allocations.
+    if !crate::memory_budget::can_publish(budget, next, l.budget(), l.used()) {
+        return None;
+    }
     // SAFETY: the title's pool budget, eight bytes in its image, written
     // under its lock as its pager reads it.
     unsafe { (l.0.budget as *mut u64).write_volatile(next) };
@@ -1527,6 +1536,10 @@ pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
         }
     }
     drop(l);
+    if next > budget {
+        // New room unblocks the same callers as a returned page.
+        notify_freed(true, FreedSlots::default());
+    }
     Some(next)
 }
 

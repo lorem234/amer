@@ -40,6 +40,9 @@ jobs:
       - name: Test command list scheduling, pacing, render barriers and caches
         run: |
           cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests:: frame::tests:: texture_at_cache_tests:: sendprep::tests:: thin::adapt::tests:: thin::priority_tests::
+      - name: Test VRAM accounting, upload lookups and texture streaming
+        run: |
+          cargo test --locked -p larp-gpu --lib -- memory_budget::tests:: upload_index::tests:: keptagain::tests:: elastic_cap_preserves_6gb_and_protects_8gb_headroom meeting_keeps_the_predecessor_rule_and_key_order
 
   windows:
     runs-on: windows-2025
@@ -149,7 +152,16 @@ jobs:
           New-Item -ItemType Directory -Path dist/bin | Out-Null
           Copy-Item "$root/bin/larp-loren.exe" dist/bin/
           Copy-Item CREDITS.md,LICENSE,LOREN.md,launcher/Play-Series-S-30.cmd,launcher/Play-Chapter-3.cmd dist/
-          Get-FileHash dist/AmerLoren.exe,dist/bin/larp-loren.exe | Format-List
+          Set-Content -Encoding ascii dist/BUILD.txt "$env:LARP_BUILD $env:LARP_COMMIT"
+          Push-Location dist
+          try {
+            $sums = Get-ChildItem -File -Recurse | Sort-Object FullName | ForEach-Object {
+              $path = [IO.Path]::GetRelativePath($pwd.Path, $_.FullName).Replace('\','/')
+              "$((Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $path"
+            }
+            $sums | Set-Content -Encoding ascii SHA256SUMS.txt
+            $sums
+          } finally { Pop-Location }
       # This is an overlay for a separate v5.2.8.1 runtime directory. Keep
       # its original replacement shaders and third-party DLLs byte-for-byte.
       - uses: actions/upload-artifact@v6

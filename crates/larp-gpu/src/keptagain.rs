@@ -72,6 +72,9 @@ pub(crate) struct Guard {
     dropped: HashMap<Key, u64>,
     /// Protected: when last found or asked again (ms).
     protected: HashMap<Key, u64>,
+    /// Lower bound on the oldest protected timestamp. Removing or refreshing
+    /// an entry can leave it too early, never too late for expiry.
+    oldest: u64,
 }
 
 impl Guard {
@@ -95,10 +98,21 @@ impl Guard {
             return;
         }
         add(AGAIN_SOON, 1);
-        if self.protected.len() >= limit {
-            self.protected.retain(|_, &mut last| now.saturating_sub(last) <= PROTECT_MS);
+        // Under the shared mip-store lock, avoid a whole-table scan for
+        // each re-request while there cannot possibly be an expired entry.
+        if self.protected.len() >= limit && now.saturating_sub(self.oldest) > PROTECT_MS {
+            let mut oldest = now;
+            self.protected.retain(|_, &mut last| {
+                if now.saturating_sub(last) > PROTECT_MS {
+                    return false;
+                }
+                oldest = oldest.min(last);
+                true
+            });
+            self.oldest = oldest;
         }
         if self.protected.len() < limit.min(MOST_NAMES) {
+            self.oldest = if self.protected.is_empty() { now } else { self.oldest.min(now) };
             self.protected.insert(name, now);
         }
     }
@@ -106,6 +120,7 @@ impl Guard {
     /// A change found `name` kept at `now`: a protected one stays so.
     pub(crate) fn found(&mut self, name: Key, now: u64) {
         if let Some(last) = self.protected.get_mut(&name) {
+            self.oldest = self.oldest.min(now);
             *last = now;
         }
     }
@@ -230,6 +245,57 @@ mod tests {
         assert!(g.pass_over(A, 0, 100_000 + PROTECT_MS));
         assert!(!g.pass_over(A, 0, 100_001 + PROTECT_MS));
         assert_eq!(g.holding(), 0);
+    }
+
+    #[test]
+    fn expiry_bound_respects_refresh_and_the_exact_timeout() {
+        let mut g = Guard::default();
+        g.dropped(A, 0);
+        g.asked(A, 0, 1);
+        g.found(A, 20);
+        for now in [PROTECT_MS + 1, PROTECT_MS + 20] {
+            g.dropped(B, now);
+            g.asked(B, now, 1);
+            assert_eq!(g.oldest, 20);
+            assert!(g.protected.contains_key(&A));
+            assert!(!g.protected.contains_key(&B));
+        }
+        let now = PROTECT_MS + 21;
+        g.dropped(B, now);
+        g.asked(B, now, 1);
+        assert_eq!(g.holding(), 1);
+        assert!(g.protected.contains_key(&B));
+        assert!(!g.protected.contains_key(&A));
+    }
+
+    #[test]
+    fn bounded_expiry_matches_eager_eviction_with_changing_caps() {
+        let mut g = Guard::default();
+        let mut eager = HashMap::new();
+        let mut seed = 17u32;
+        for i in 0..20_000u64 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let key = (seed % 75, 0, 0);
+            let now = i * 937;
+            let cap = ((seed >> 8) % 65) as usize;
+            if seed % 5 == 0 {
+                g.found(key, now);
+                if let Some(last) = eager.get_mut(&key) {
+                    *last = now;
+                }
+            } else {
+                g.dropped(key, now);
+                g.asked(key, now, cap);
+                eager.remove(&key);
+                if eager.len() >= cap {
+                    eager.retain(|_, &mut last| now.saturating_sub(last) <= PROTECT_MS);
+                }
+                if eager.len() < cap {
+                    eager.insert(key, now);
+                }
+            }
+            assert_eq!(g.protected, eager);
+        }
     }
 
     #[test]

@@ -283,7 +283,7 @@ pub(crate) fn placed_in(base: u64, len: u64) -> (u64, u64, u64) {
     fn pages((start, end): (u64, u64)) -> u64 {
         (end & !0xFFF).saturating_sub((start + 0xFFF) & !0xFFF)
     }
-    with_registry(|r| {
+    with_registry_read(|r| {
         let (mut textures, mut bytes, mut whole) = (0u64, 0u64, 0u64);
         let mut run: Option<(u64, u64)> = None;
         for (&at, e) in r.entries.range(base..base.saturating_add(len)) {
@@ -870,10 +870,21 @@ impl Registry {
     }
 
     /// The starts of the entries whose range meets `[start, end)`.
-    fn meeting(&self, start: u64, end: u64) -> Vec<u64> {
-        let before = self.entries.range(..start).next_back().filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(a, _)| *a);
-        before.into_iter().chain(self.entries.range(start..end).map(|(a, _)| *a)).collect()
+    fn meeting(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, &Entry)> {
+        meeting_entries(&self.entries, start, end, move |a, e| e.shape.meets(a, start, end))
     }
+}
+
+/// Keep the existing selection (only the immediate predecessor can be
+/// added) and its order, but return entries from the first range walk.
+fn meeting_entries<T>(
+    entries: &BTreeMap<u64, T>,
+    start: u64,
+    end: u64,
+    before_meets: impl FnOnce(u64, &T) -> bool,
+) -> impl Iterator<Item = (u64, &T)> {
+    let before = entries.range(..start).next_back().filter(|(a, e)| before_meets(**a, e));
+    before.into_iter().chain(entries.range(start..end)).map(|(&a, e)| (a, e))
 }
 
 static REGISTRY: std::sync::RwLock<Option<Registry>> = std::sync::RwLock::new(None);
@@ -1640,23 +1651,27 @@ pub(crate) fn placed(view: &View) {
         told(address);
         return;
     };
-    let (kind, refill, others) = with_registry(|r| {
+    let (kind, refill, _others) = with_registry_read(|r| {
         let found = match r.entries.get(&address) {
             Some(e) if e.key == key && e.first == first => (AGAIN, Some(e.hosted.clone())),
             Some(e) if e.key == key => (LEVELS, None),
             Some(_) => (OTHER, None),
             None => (NEW, None),
         };
-        // Other entries this event's range meets, with their events.
-        let others: Vec<(u64, u64)> = r
+        // Overlap tracking only feeds diagnostics; release builds never
+        // need to walk neighboring textures or allocate a list here.
+        #[cfg(feature = "diagnostics")]
+        let others: Vec<_> = r
             .meeting(address, address + shape.len.max(1))
-            .into_iter()
-            .filter(|&a| a != address)
-            .filter_map(|a| r.entries.get(&a).map(|e| (a, e.serial)))
+            .filter(|(a, _)| *a != address)
+            .map(|(a, e)| (a, e.serial))
             .collect();
+        #[cfg(feature = "diagnostics")]
         if !others.is_empty() {
             add(OVERLAPS, 1);
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let others = ();
         (found.0, found.1, others)
     });
     add(EVENTS + kind, 1);
@@ -1720,7 +1735,7 @@ pub(crate) fn placed(view: &View) {
         // event or leaves; so are shown levels not there at the read.
         #[cfg(feature = "diagnostics")]
         {
-            for &other in &others {
+            for &other in &_others {
                 follow(OVERLAP, other, Some((address, serial)), frame, String::new());
             }
         }
@@ -1731,8 +1746,6 @@ pub(crate) fn placed(view: &View) {
         let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
         send_late(&late);
     });
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = others;
     #[cfg(feature = "diagnostics")]
     add(EVENT_US, began.elapsed().as_micros() as u64);
 }
@@ -3013,13 +3026,12 @@ pub(crate) fn ours(at: usize, len: usize) {
     for from in [Some(at), crate::streamed::alias(at)].into_iter().flatten() {
         let (start, end) = (from as u64, (from as u64).saturating_add(len as u64));
         with_registry(|r| {
-            let hit = r.meeting(start, end);
-            if hit.is_empty() {
+            let mut hit = r.meeting(start, end).peekable();
+            if hit.peek().is_none() {
                 return;
             }
             with_queue(|q| {
-                for a in hit {
-                    let Some(e) = r.entries.get(&a) else { continue };
+                for (a, e) in hit {
                     add(OWN_WRITES, 1);
                     // Followed until the entry has a later event or leaves.
                     #[cfg(feature = "diagnostics")]
@@ -5279,9 +5291,10 @@ mod slots_showing_batch_tests {
 
 #[cfg(test)]
 mod read_late_release_tests {
+    use std::collections::BTreeMap;
     use std::sync::{Condvar, Mutex};
 
-    use super::{BOUND, Bytes, Queue, drop_for_release, settle_reading};
+    use super::{BOUND, Bytes, Queue, drop_for_release, meeting_entries, settle_reading};
 
     #[test]
     fn a_release_across_a_drain_does_not_take_a_newer_reservation() {
@@ -5305,6 +5318,21 @@ mod read_late_release_tests {
         let now = q.epoch;
         q.unreserve(now, f_total);
         assert_eq!(q.bytes, newer);
+    }
+
+    #[test]
+    fn meeting_keeps_the_predecessor_rule_and_key_order() {
+        let input = BTreeMap::from([(8, 24), (12, 1), (20, 4), (24, 10)]);
+        let read = |a, b| {
+            meeting_entries(&input, a, b, |start, len| start + len > a)
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(7, 25), [8, 12, 20, 24]);
+        assert_eq!(read(11, 23), [8, 12, 20]);
+        // 8..32 is not returned once 12 is the immediate predecessor.
+        assert_eq!(read(13, 24), [20]);
+        assert!(read(34, 40).is_empty());
     }
 
     #[test]
