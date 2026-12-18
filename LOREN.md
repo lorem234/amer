@@ -27,6 +27,14 @@ For a direct launch, double-click **Play-Series-S-30.cmd** next to **AmerLoren.e
 
 Compare the same drive for two minutes after loading. For the direct launch check the latest `logs\series-s-cpu-*.log`, or use `logs\play.log` for the launcher. Look for `deferred lists (auto)` with at least three comparable pairs, then check `process CPU`, `fps`, `times between presents` and `card memory` at similar draw counts. The CPU reading averages work across all runtime threads in units of logical cores. Repeated stream refusals or increasing shared memory can indicate memory pressure. A 30 FPS cap cannot guarantee that every scene finishes in 33.3 ms.
 
+## Chapter 3 performance profile
+
+Run **Play-Chapter-3.cmd** beside the launcher on an i5-12450H and RTX 4050 Laptop GPU. The shortcut uses the existing standard runtime, saves and cache in that folder. It also works in a separate stock AMER 5.2.8.1 installation. The stock runtime does not gain Loren's weather hooks. Use the usual launcher to return to your saved settings.
+
+The profile keeps Series S, 1664×936 borderless output, DLSS Performance with preset M, the 6 GB texture settings and a 30 FPS target. It disables frame generation and Reflex, lets Windows schedule across all cores, and uses four translation workers with adaptive command list scheduling. The GPU can start ready work while the CPU prepares the rest. Turning off generated frames can reduce displayed FPS even if the game renders real frames faster.
+
+To compare, drive the same route from the same save for two minutes with each launch method. Compare the gameplay samples in `logs\play.log` and the new `logs\chapter3-*.log` at similar draw counts. Look for higher rendered FPS and a lower 95th percentile time between presents. Ignore loading screens and the first cache rebuild. Run `Play-Chapter-3.cmd --check` to inspect the settings without launching.
+
 ## Flickering shadows and grainy roads
 
 These two adjustments work with the existing launcher. Each can be changed independently. Compare the same view in daylight after restarting the game, keeping the render scale and frame generation unchanged.

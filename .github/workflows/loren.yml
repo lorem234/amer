@@ -110,6 +110,14 @@ jobs:
           foreach ($entry in $vars.GetEnumerator()) {
             if ($settings -notcontains "$($entry.Key)=$($entry.Value)") { throw "Direct launch mismatch for $($entry.Key)" }
           }
+          Copy-Item launcher/Play-Chapter-3.cmd $dir
+          $profileSettings = & "$dir/Play-Chapter-3.cmd" --check
+          if ($LASTEXITCODE -ne 0 -or $profileSettings -notcontains 'Runtime: bin\larp-loren.exe' -or
+              $profileSettings -notcontains 'LARP_RESOLUTION=1664x936' -or
+              $profileSettings -notcontains 'LARP_CORES=free' -or $profileSettings -notcontains 'LARP_THIN_THREADS=4' -or
+              $profileSettings -notcontains 'LARP_FRAME_GENERATION=off' -or
+              $profileSettings -notcontains 'LARP_SEND_AS_PREPARED=1' -or $profileSettings -notcontains 'LARP_WEATHER=off' -or
+              $profileSettings -notcontains "LARP_DATA_DIR=$dir\data") { throw 'Chapter 3 profile mismatch' }
       - name: Use the repository Rust toolchain
         run: rustc -Vv
       - name: Build runtime
@@ -140,7 +148,7 @@ jobs:
           }
           New-Item -ItemType Directory -Path dist/bin | Out-Null
           Copy-Item "$root/bin/larp-loren.exe" dist/bin/
-          Copy-Item CREDITS.md,LICENSE,LOREN.md,launcher/Play-Series-S-30.cmd dist/
+          Copy-Item CREDITS.md,LICENSE,LOREN.md,launcher/Play-Series-S-30.cmd,launcher/Play-Chapter-3.cmd dist/
           Get-FileHash dist/AmerLoren.exe,dist/bin/larp-loren.exe | Format-List
       # This is an overlay for a separate v5.2.8.1 runtime directory. Keep
       # its original replacement shaders and third-party DLLs byte-for-byte.

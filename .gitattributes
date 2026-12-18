@@ -3,3 +3,4 @@
 crates/larp-shader/src/**/*.rs text eol=lf
 crates/larp-gpu/src/shader_cache.rs text eol=lf
 launcher/Play-Series-S-30.cmd text eol=crlf
+launcher/Play-Chapter-3.cmd text eol=crlf
