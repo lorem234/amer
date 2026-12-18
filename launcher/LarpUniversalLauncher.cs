@@ -3247,6 +3247,7 @@ namespace AmerLauncher
         internal static void ApplyScheduling(Dictionary<string, string> env, int processors, string cpu)
         {
             env.Remove("LARP_SUBMIT_AHEAD");
+            env.Remove("LARP_FG_FENCE_CAP");
             env["LARP_TEXTURE_AT_CACHE"] = "1";
             env["LARP_SEND_AS_PREPARED"] = "1";
             env["LARP_DEFER_LISTS"] = "auto";
@@ -3301,6 +3302,7 @@ namespace AmerLauncher
             env["LARP_DEFER_LISTS"] = "1";
             env["LARP_THIN_THREADS"] = "6";
             env["LARP_THIN_EARLY_PRIORITY"] = "1";
+            env["LARP_FG_FENCE_CAP"] = "adaptive";
             env["LARP_SEND_AS_PREPARED"] = "0";
             env.Remove("LARP_SUBMIT_AHEAD");
             // The runtime checks both adapter memory and output dimensions.

@@ -17067,6 +17067,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         let busy = card_clock_line(frames, ms);
+        crate::dlssfg::sync_second(frames, fps, busy);
         self.headline.add(
             elapsed.as_secs_f64(),
             frames,

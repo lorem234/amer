@@ -448,8 +448,7 @@ pub fn tick_begin() {
         }
         slept(before.elapsed().as_micros() as u64);
     }
-    // Deterministic pre-tick GPU-fence cap when native/FSR/MVFG frame generation is
-    // active: prevents >1 real frame queuing ahead if NVAPI sleep returns early.
+    // Limit GPU lead even if NVAPI sleep returns early.
     crate::dlssfg::wait_previous_frame();
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);

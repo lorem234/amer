@@ -28,6 +28,8 @@ Use **AmerLoren.exe → Play** to keep your own upscaler, render scale and frame
 
 On 12-thread Intel systems, normal **Play** with the above configuration at 1920×1080, 30 FPS, DLSS and DLSS 2x uses six workers to translate graphics command lists. **Series S 30 → 60** uses the same scheduling. Windows can schedule the game and workers across all 12 logical processors. Actual utilization varies with the workload. The HUD stays at 1080p on eligible low-memory GPUs. Other normal Play configurations retain adaptive command list scheduling.
 
+This configuration sets `LARP_FG_FENCE_CAP=adaptive`. Initially each game update waits for the latest GPU frame. After two consecutive one-second intervals with repeated waits, FPS below target and enough GPU and memory headroom, the game can start one update earlier. This may increase input latency by up to one frame. The tighter limit returns under pressure, after a history reset or long pause, or when the render rate holds near 30 FPS. Resource fences remain active at both limits.
+
 Press **F10** even in Xbox mode, or hold **View + Menu** on the controller. Use **Upscaling** for the upscaler and render scale, and **Frames** for frame generation and Reflex. Some options apply on the next frame reset or restart. With the launcher minimized or left open, the in-game restart command goes through the launcher. If the launcher closes on launch, exit and reopen it to apply startup changes. Shared F10 edits are merged into the launcher when play ends or the launcher next opens. Both launcher buttons allow edits. Use Play to retain custom values on the next launch. The Series S button reapplies its preset each time. Direct scripts use fixed profiles.
 
 ## Controller input
@@ -42,6 +44,8 @@ Select **Button Prompts → Xbox** in **AmerLoren.exe** for controller-only play
 Compare the same drive for two minutes after loading. In the launcher's `logs\play.log`, check for `LARP_CORES=free`, `LARP_DEFER_LISTS=1` and `threads=6 requested=6`. The direct script writes to `logs\series-s-cpu-*.log` and uses a different profile.
 
 Compare `fps`, `times between presents` and `card memory` at similar draw counts. `process CPU` measures work across the process in logical cores. The five-second `thread CPU` samples show simulation, render, submit and individual list workers after two readings. Each percentage measures the entire thread. Roles with the same thread ID share the same measurement. `FG fence cap` reports GPU waits even with Reflex off. A 30 FPS cap cannot guarantee that every scene finishes in 33.3 ms.
+
+In the one-second `adaptive FG` lines, `depth=1` waits for the newest checkpoint and `depth=2` allows the next CPU update while the GPU finishes that frame. `advanced` counts updates in the preceding interval that could skip this wait because the older checkpoint had completed. `room=false` means memory headroom was insufficient or unavailable.
 
 ## Chapter 3 performance profile
 

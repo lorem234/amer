@@ -79,8 +79,15 @@ pub(crate) const HUD_RING: usize = 6;
 pub(crate) const HUD_RING_CAPPED: usize = 3;
 
 #[inline]
-fn active_ring_slots(fence_cap: bool) -> usize {
-    if fence_cap { HUD_RING_CAPPED } else { HUD_RING }
+fn active_ring_slots(cap: crate::dlssfg::FenceCap) -> usize {
+    use crate::dlssfg::FenceCap;
+    // Size once for the maximum lead. Never resize live textures when
+    // adaptive scheduling toggles between one and two frames.
+    match cap {
+        FenceCap::One => HUD_RING_CAPPED,
+        FenceCap::Adaptive => HUD_RING_CAPPED + 1,
+        FenceCap::Off => HUD_RING,
+    }
 }
 
 /// A copy of the colour without the interface paired with an active lease on
@@ -354,7 +361,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<HudlessCopy> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let ring_slots = active_ring_slots(crate::dlssfg::fg_fence_cap_enabled());
+    let ring_slots = active_ring_slots(crate::dlssfg::FenceCap::configured());
     let mut ring = lock(&HUD_RING_STATE);
     ring.acquire_or_busy(size, format.0, id, ring_slots, &HUD_COUNTS[HUD_BUSY], |n| {
         let mut ours = desc;
@@ -423,7 +430,7 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<HudlessCopy> {
 #[cfg(test)]
 mod tests {
     use super::{CopyLease, HUD_RING, HUD_RING_CAPPED, HudlessRing, active_ring_slots, wanted_for};
-    use crate::dlssfg::Generator;
+    use crate::dlssfg::{FenceCap, Generator};
 
     fn make_ring() -> HudlessRing<u32> {
         HudlessRing::new()
@@ -441,9 +448,10 @@ mod tests {
         assert!(wanted_for(false, 1, Some(Generator::Dlss)));
         assert!(wanted_for(false, 1, Some(Generator::Fsr)));
         assert!(wanted_for(false, 1, Some(Generator::Ditto)));
-        assert_eq!(active_ring_slots(true), HUD_RING_CAPPED);
+        assert_eq!(active_ring_slots(FenceCap::One), HUD_RING_CAPPED);
+        assert_eq!(active_ring_slots(FenceCap::Adaptive), 4);
         assert_eq!(HUD_RING_CAPPED, 3);
-        assert_eq!(active_ring_slots(false), HUD_RING);
+        assert_eq!(active_ring_slots(FenceCap::Off), HUD_RING);
     }
 
     #[test]

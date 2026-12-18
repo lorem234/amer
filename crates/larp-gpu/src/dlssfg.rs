@@ -1124,7 +1124,9 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Copy
     let (vectors_desc, vectors_key) = describe(vectors);
     let made_for = [depth_key, vectors_key];
     let single = single_input_copy();
-    let cap = input_copy_cap(single, fg_fence_cap_enabled());
+    // Keep the third pair available for adaptive two-frame overlap. Leases
+    // and cross-queue waits still govern reuse regardless of simulation lead.
+    let cap = input_copy_cap(single, FenceCap::configured() == FenceCap::One);
     let mut pool = held(&COPIES);
     let format_changed = pool.pairs.first().is_some_and(|pair| pair.copies.made_for != made_for);
     let present = STREAMLINE_PRESENT.load(Relaxed);
@@ -1879,6 +1881,9 @@ fn settled_present(
     presenting
 }
 
+mod overlap;
+pub(crate) use overlap::Cap as FenceCap;
+
 /// Free-threaded GPU fence checkpoint `(fence, value)` for the pre-tick FG
 /// depth cap (`wait_previous_frame`).
 struct FenceCheckpoint {
@@ -1889,78 +1894,98 @@ struct FenceCheckpoint {
 // SAFETY: `ID3D12Fence` is free-threaded COM (`GetCompletedValue`, `SetEventOnCompletion`).
 unsafe impl Send for FenceCheckpoint {}
 
-#[derive(Default)]
 struct FrameFences {
     curr: Option<FenceCheckpoint>,
+    previous: Option<u64>,
+    controller: overlap::Controller,
+    advanced: u32,
 }
 
 impl FrameFences {
-    fn push(&mut self, next: FenceCheckpoint) {
-        self.curr = Some(next);
-    }
+    const NEW: Self = Self {
+        curr: None, previous: None, controller: overlap::Controller::NEW, advanced: 0,
+    };
 
-    fn clear(&mut self) {
-        self.curr = None;
+    fn push(&mut self, next: FenceCheckpoint, reset: bool) {
+        // Fence values can skip numbers. Only use an actual previous
+        // checkpoint from this graphics queue and this generation history.
+        let prior = self.curr.as_ref()
+            .filter(|c| c.fence.as_raw() == next.fence.as_raw())
+            .map(|c| c.value);
+        self.previous = self.controller.checkpoint(prior, next.value, reset);
+        if self.previous.is_none() {
+            self.advanced = 0;
+        }
+        self.curr = Some(next);
     }
 }
 
-static FRAME_FENCES: Mutex<FrameFences> = Mutex::new(FrameFences { curr: None });
+static FRAME_FENCES: Mutex<FrameFences> = Mutex::new(FrameFences::NEW);
 static FENCE_CAP_WAITS: AtomicU64 = AtomicU64::new(0);
 static FENCE_CAP_US: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the pre-tick `V_K` GPU-fence cap is enabled while native/FSR/MVFG
-/// frame generation runs (`LARP_FG_FENCE_CAP`, default on; `0`/`off` disables).
-pub(crate) fn fg_fence_cap_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_FG_FENCE_CAP")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        if on {
-            tracing::info!("frame generation: pre-tick V_K GPU-fence cap active (LARP_FG_FENCE_CAP=1)");
-        } else {
-            tracing::info!("frame generation: pre-tick V_K GPU-fence cap disabled (LARP_FG_FENCE_CAP=0)");
-        }
-        on
-    })
+fn adaptive() -> bool {
+    FenceCap::configured() == FenceCap::Adaptive && running() == Some(Generator::Dlss)
+        && generated_each() == 1 && !single_input_copy()
 }
 
-fn note_frame_fence(fence: &ID3D12Fence, value: u64) {
-    if value == 0 {
+/// The frame meter calls this once a second, independently of Reflex.
+pub(crate) fn sync_second(frames: f64, fps: f64, busy: Option<f64>) {
+    if !adaptive() {
         return;
     }
-    held(&FRAME_FENCES).push(FenceCheckpoint { fence: fence.clone(), value });
+    let room = crate::cardmem::pressure_level() < 3
+        && crate::cardmem::figures().is_some_and(|f| f.used <= f.target());
+    let (depth, advanced) = {
+        let mut state = held(&FRAME_FENCES);
+        if state.previous.is_none() {
+            return;
+        }
+        state.controller.second(frames, fps, busy, room);
+        (state.controller.depth(), std::mem::take(&mut state.advanced))
+    };
+    tracing::info!(depth, advanced, room, "adaptive FG: next frame limit and ticks that avoided a wait");
+}
+
+fn note_frame_fence(fence: &ID3D12Fence, value: u64, reset: bool) {
+    if value == 0 {
+        clear_frame_fences();
+        return;
+    }
+    held(&FRAME_FENCES).push(FenceCheckpoint { fence: fence.clone(), value }, reset);
 }
 
 /// Records the latest `GRAPHICS` fence checkpoint for XeSS FG presents so the
 /// pre-tick `V_K` GPU-fence cap (`wait_previous_frame`) bounds CPU-to-GPU lead
 /// identically to DLSS/FSR/MVFG frame generation.
 pub(crate) fn note_xefg_frame_fence(fence: &ID3D12Fence, value: u64) {
-    note_frame_fence(fence, value);
+    note_frame_fence(fence, value, true);
 }
 
 fn clear_frame_fences() {
-    held(&FRAME_FENCES).clear();
+    *held(&FRAME_FENCES) = FrameFences::NEW;
 }
 
-/// Layer 2 latency & texture-streaming cap: called from `reflex::tick_begin()`
-/// after `NvAPI_D3D_Sleep()` and before `SimulationStart`. Waits on the most
-/// recently presented frame's `GRAPHICS` fence (`V_K`), which in RAGE9's 3-stage
-/// pipeline (Update K+2, Render K+1, GPU K) bounds in-flight GPU work to 1 real
-/// frame (`<= 4-5` submissions), bounding input latency and keeping `texevents`
-/// sharp mip promotions unblocked while avoiding GPU idle bubbles.
+/// Wait before simulation for the latest graphics checkpoint by default.
+/// Adaptive DLSS 2x may instead wait on its predecessor, letting the CPU
+/// start a tick while the GPU is finishing the latest real frame.
 pub(crate) fn wait_previous_frame() {
-    if (generated_each() == 0 && !crate::xefg::presents()) || !fg_fence_cap_enabled() {
+    if (generated_each() == 0 && !crate::xefg::presents()) || FenceCap::configured() == FenceCap::Off {
         return;
     }
-    let curr = {
+    let adapt = adaptive();
+    let (fence, target, latest) = {
         let guard = held(&FRAME_FENCES);
-        guard.curr.as_ref().map(|c| (c.fence.clone(), c.value))
+        let Some(c) = guard.curr.as_ref() else { return };
+        let target = if adapt { guard.controller.target(c.value, guard.previous) } else { c.value };
+        (c.fence.clone(), target, c.value)
     };
-    let Some((fence, target)) = curr else { return };
     // SAFETY: live `ID3D12Fence`.
     let completed = unsafe { fence.GetCompletedValue() };
     if completed >= target || completed == u64::MAX {
+        if completed < latest {
+            held(&FRAME_FENCES).advanced += 1;
+        }
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: pre-tick V_K fence cap");
@@ -1990,7 +2015,15 @@ pub(crate) fn wait_previous_frame() {
             }
         }
     });
-    note_fence_wait(before.elapsed().as_micros() as u64);
+    let us = before.elapsed().as_micros() as u64;
+    note_fence_wait(us);
+    if adapt {
+        // No state lock is held across a driver call or a blocking wait.
+        let mut state = held(&FRAME_FENCES);
+        if state.curr.as_ref().is_some_and(|c| c.fence.as_raw() == fence.as_raw() && c.value == latest) {
+            state.controller.wait(us);
+        }
+    }
 }
 
 pub(crate) fn note_fence_wait(us: u64) {
@@ -3520,7 +3553,7 @@ pub(crate) fn present(
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
-    note_frame_fence(&p.fence, p.sent);
+    note_frame_fence(&p.fence, p.sent, reset || p.step > Duration::from_millis(250));
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
