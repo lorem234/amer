@@ -14,9 +14,11 @@ The renderer clears discarded water render targets. The **Water Halo Alias Fix**
 
 For optional No-RT or Legacy mode, name the separate copy of the stock legacy executable `bin\legacy\larp-loren-legacy.exe`. This prebuilt fallback keeps its own `cache\legacy` and lacks the changes in the standard runtime.
 
-## Series S at 30 FPS
+## Series S at 30 rendered FPS
 
-With an NVIDIA RTX GPU, the Standard runtime, ray tracing and DLSS installed, choose **Series S 30 FPS** on the Play tab once setup is ready. The normal **Play** button still launches your saved configuration. Both buttons use the same Loren saves and caches.
+For a 60 FPS display target on a supported RTX 40 or newer GPU, choose the Standard runtime, install DLSS and DLSS frame generation, set frame generation to **2x** with **DLSS**, then click **Series S 30 → 60** on the Play tab. This uses stock Series S scene settings even if normal Play uses the 6 GB tune. Each rendered frame gets one intermediate frame. A sustained 60 FPS needs 30 rendered FPS. At 18 rendered FPS, expect roughly 36 displayed FPS.
+
+With frame generation off or without that DLSS 2x configuration, the button reads **Series S 30 FPS** and launches without generation. Normal **Play** uses your saved configuration. All three paths use the same Loren saves and caches.
 
 For a direct launch, double-click **Play-Series-S-30.cmd** next to **AmerLoren.exe**. This uses fullscreen and skips the intro. Leave its console window open while playing. It writes a separate `logs\series-s-*.log`. Run `Play-Series-S-30.cmd --check` to print the settings without starting the game. A correct launch shows `LARP_SERIES_S_30=1`, `LARP_RESOLUTION=1920x1080` and `LARP_FRAME_GENERATION=off`. Selecting Series S as the console under normal Play alone does not activate these overrides.
 
@@ -24,16 +26,16 @@ For a direct launch, double-click **Play-Series-S-30.cmd** next to **AmerLoren.e
 
 Use **AmerLoren.exe → Play** to keep your own upscaler, render scale and frame generation. Normal Play uses adaptive command list scheduling and early submission. On 12-thread Intel CPUs it also uses four translation workers and lets Windows distribute work across all cores.
 
-Press **F10** even in Xbox mode, or hold **View + Menu** on the controller. Use **Upscaling** for the upscaler and render scale, and **Frames** for frame generation and Reflex. Some options apply on the next frame reset or restart. With the launcher minimized or left open, the in-game restart command goes through the launcher. If the launcher closes on launch, exit and reopen it to apply startup changes. Shared F10 edits are merged into the launcher when play ends or the launcher next opens. The dedicated Series S button and direct scripts are fixed profiles.
+Press **F10** even in Xbox mode, or hold **View + Menu** on the controller. Use **Upscaling** for the upscaler and render scale, and **Frames** for frame generation and Reflex. Some options apply on the next frame reset or restart. With the launcher minimized or left open, the in-game restart command goes through the launcher. If the launcher closes on launch, exit and reopen it to apply startup changes. Shared F10 edits are merged into the launcher when play ends or the launcher next opens. Both launcher buttons allow edits. Use Play to retain custom values on the next launch. The Series S button reapplies its preset each time. Direct scripts use fixed profiles.
 
 ## Controller input
 
 Select **Button Prompts → Xbox** in **AmerLoren.exe** for controller-only play. Loren ignores keyboard and mouse gameplay input from startup, including when the pad is idle or disconnected. The Windows pointer stays hidden over the active game area, including the map. Windows shortcuts still work. Select **Auto** and relaunch for mixed input. Both direct shortcuts read the saved launcher choice and default to Xbox if it is missing.
 
-* The preset requests a 30 FPS cap with frame generation and Reflex off. DLSS Performance (0.50 scale, preset M) reconstructs a 1920×1080 output. The internal resolution is lower than the console's usual render scale.
+* The preset requests a 30 FPS render cap. The 2x option uses the launcher's Reflex setting. DLSS Performance (0.50 scale, preset M) reconstructs a 1920×1080 output. The internal resolution is lower than the console's usual render scale.
 * The title supplies its Series S lighting, shadows, mip bias and draw distances. The preset skips custom engine quality overrides, including the flicker and road adjustments below, for this launch. Regular Play retains them.
 * The HUD uses 1080p targets on eligible low-memory GPUs. Texture streaming uses the automatic budget with full texture detail. Recording threads reuse texture lookups and can send ready work to the GPU during large submissions. Frame waits adjust their final busy wait to the scheduler's wake-up delay.
-* The renderer prioritizes command lists needed for the current frame. It compares translating commands on the game threads with using separate workers, favoring the mode with better frame times and fewer spikes. On 12-thread Intel CPUs the preset uses four command list workers and lets Windows schedule across all available cores. Shader compiler settings stay unchanged.
+* The renderer prioritizes command lists needed for the current frame. It compares translating commands on the game threads with using separate workers, favoring the mode with better frame times and fewer spikes. On 12-thread Intel CPUs the preset uses four command list workers. The 2x option favors performance cores for game and recording threads when the runtime detects hybrid cores. Shader compiler settings stay unchanged.
 
 Compare the same drive for two minutes after loading. For the direct launch check the latest `logs\series-s-cpu-*.log`, or use `logs\play.log` for the launcher. Look for `deferred lists (auto)` with at least three comparable pairs, then check `process CPU`, `fps`, `times between presents` and `card memory` at similar draw counts. The CPU reading averages work across all runtime threads in units of logical cores. Repeated stream refusals or increasing shared memory can indicate memory pressure. A 30 FPS cap cannot guarantee that every scene finishes in 33.3 ms.
 

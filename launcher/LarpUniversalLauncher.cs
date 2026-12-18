@@ -3052,6 +3052,7 @@ namespace AmerLauncher
             _btnMissingFix.Visible = !busy && !string.IsNullOrEmpty(_missingAction) && _missingAction != "preload";
             _btnSeriesS.Visible = !busy && string.IsNullOrEmpty(_missingAction) && hasExe &&
                 !isLegacyBin && _gpu.IsNvidia && hasDlss;
+            _btnSeriesS.Text = SeriesSUsesDlssFg() ? "Series S 30 → 60" : "Series S 30 FPS";
 
             if (busy) return;
             if (!hasExe) _lblHeroStatus.Text = "Missing " + (isLegacyBin ? @"bin\legacy\larp-loren-legacy.exe" : @"bin\larp-loren.exe") + " in " + _larpRoot;
@@ -3273,6 +3274,25 @@ namespace AmerLauncher
                                            "LARP_FRAME_GENERATOR", "LARP_MFG_UNLOCKER", "LARP_FG_TURN_RESET", "LARP_RENDER_SCALE",
                                            "LARP_XESS_FG", "LARP_FG_BACKEND" })
                 env.Remove(key);
+        }
+
+        private bool SeriesSUsesDlssFg()
+        {
+            return _cfg.FrameGen == "2x" && _gpu.IsNvidiaAdaOrNewer &&
+                EffectiveFgBackend() == "dlss" && HasDlssFg();
+        }
+
+        internal static void ApplySeriesSLauncher(Dictionary<string, string> env, bool generate, string reflex, int processors, string cpu)
+        {
+            ApplySeriesS30(env);
+            if (!generate) return;
+            env["LARP_FRAME_GENERATION"] = "2x";
+            env["LARP_FRAME_GENERATOR"] = "dlss";
+            env["LARP_REFLEX"] = reflex;
+            // Prioritize game and recording threads on hybrid laptop CPUs.
+            // The runtime checks the actual core topology before binding.
+            if (processors == 12 && cpu.EndsWith("GenuineIntel", StringComparison.OrdinalIgnoreCase))
+                env["LARP_CORES"] = "fast";
         }
 
         private void LaunchGame(bool precompile, bool seriesS30 = false)
@@ -3580,11 +3600,13 @@ namespace AmerLauncher
             }
             else { env["LARP_PRESENT_QUEUE"] = _gpu.IsNvidia ? "1" : "0"; }
 
-            if (seriesS30) ApplySeriesS30(env);
-            else if (!precompile)
+            bool seriesSFg = seriesS30 && SeriesSUsesDlssFg();
+            if (!precompile)
             {
                 env["LARP_LAUNCHER_F10"] = _cfg.AfterLaunch == "close" && !_cfg.Force60Hz ? "1" : "managed";
-                ApplyScheduling(env, _logicalCores, Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER") ?? "");
+                string cpu = Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER") ?? "";
+                if (seriesS30) ApplySeriesSLauncher(env, seriesSFg, effReflex, _logicalCores, cpu);
+                else ApplyScheduling(env, _logicalCores, cpu);
             }
             args.Add("run");
             args.Add("\"" + gameExe + "\"");
@@ -3665,7 +3687,9 @@ namespace AmerLauncher
 
                 SetRunningUiState(true, precompile);
                 if (precompile) StartHidingPreloadWindow();
-                if (seriesS30) _lblHeroStatus.Text = "Series S · 1080p DLSS · 30 FPS target · Frame generation off";
+                if (seriesS30) _lblHeroStatus.Text = seriesSFg
+                    ? "Series S · 1080p DLSS · Target 30 rendered / 60 displayed FPS"
+                    : "Series S · 1080p DLSS · 30 FPS target · Frame generation off";
                 if (_cfg.AfterLaunch == "minimize" && !precompile) { WindowState = FormWindowState.Minimized; NativeApi.TrimWorkingSet(); }
             }
             catch (Exception ex)

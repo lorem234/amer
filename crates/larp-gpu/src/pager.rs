@@ -914,6 +914,7 @@ impl FreedSlots {
 /// headroom and per-class/per-run small-page slot availability stops unrelated
 /// slot churn from waking or resetting budget-refused or other-class retries.
 struct FreeSignal<const N: usize> {
+    all_runs: AtomicU64,
     generations: [AtomicU64; N],
     waiters: [AtomicUsize; N],
     wait: (Mutex<u64>, Condvar),
@@ -922,6 +923,7 @@ struct FreeSignal<const N: usize> {
 impl<const N: usize> FreeSignal<N> {
     const fn new() -> Self {
         Self {
+            all_runs: AtomicU64::new(0),
             generations: [const { AtomicU64::new(0) }; N],
             waiters: [const { AtomicUsize::new(0) }; N],
             wait: (Mutex::new(0), Condvar::new()),
@@ -929,7 +931,9 @@ impl<const N: usize> FreeSignal<N> {
     }
 
     fn epoch(&self, idx: usize) -> u64 {
-        self.generations[idx].load(Ordering::Acquire)
+        // Both counters only advance. Keep the waiter registration handshake
+        // sequentially consistent with notify_up_to's waiter check.
+        self.all_runs.load(Ordering::SeqCst).wrapping_add(self.generations[idx].load(Ordering::SeqCst))
     }
 
     fn notify_up_to(&self, count: usize) {
@@ -937,10 +941,17 @@ impl<const N: usize> FreeSignal<N> {
         if limit == 0 {
             return;
         }
-        let mut last = 0u64;
-        for g in &self.generations[..limit] {
-            last = g.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-        }
+        // Returning a page makes every run eligible. Publish it once instead
+        // of issuing a locked increment per possible slot count on every free.
+        let last = if limit == N {
+            self.all_runs.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+        } else {
+            let mut last = 0;
+            for g in &self.generations[..limit] {
+                last = g.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            }
+            last
+        };
         if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
             let mut guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
             *guard = last;
@@ -957,19 +968,19 @@ impl<const N: usize> FreeSignal<N> {
     ) -> WaitEnd {
         let guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
         let waiter = WaiterGuard::enter(&self.waiters[idx]);
-        if self.generations[idx].load(Ordering::SeqCst) == epoch {
+        if self.epoch(idx) == epoch {
             on_enter_wait();
             let (guard, timed_out) = self
                 .wait
                 .1
-                .wait_timeout_while(guard, backoff, |_| self.generations[idx].load(Ordering::Acquire) == epoch)
+                .wait_timeout_while(guard, backoff, |_| self.epoch(idx) == epoch)
                 .unwrap_or_else(|e| e.into_inner());
             drop(waiter);
             drop(guard);
             if timed_out.timed_out() {
                 WaitEnd::Timeout
             } else {
-                debug_assert_ne!(self.generations[idx].load(Ordering::Acquire), epoch);
+                debug_assert_ne!(self.epoch(idx), epoch);
                 WaitEnd::Freed
             }
         } else {
@@ -1048,6 +1059,34 @@ const REFUSAL_SPIN_THRESHOLD: u32 = 16;
 /// Upper bound on a single refusal park if no matching [`free_map`] arrives sooner.
 const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
 
+// Small successful allocations and frees can continually clear individual
+// streaks while larger requests spin. Count only failures on this thread,
+// across classes, and expire the count between bursts.
+#[derive(Clone, Copy)]
+struct RetryBurst {
+    start: Option<std::time::Instant>,
+    failures: u32,
+}
+
+impl RetryBurst {
+    const EMPTY: Self = Self { start: None, failures: 0 };
+    const LIMIT: u32 = 32;
+    const WINDOW: Duration = Duration::from_millis(2);
+
+    fn refused(&mut self, now: std::time::Instant) -> bool {
+        if self.start.is_none_or(|start| now.duration_since(start) >= Self::WINDOW) {
+            self.start = Some(now);
+            self.failures = 0;
+        }
+        self.failures += 1;
+        if self.failures < Self::LIMIT {
+            return false;
+        }
+        *self = Self::EMPTY;
+        true
+    }
+}
+
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
         BUDGET_FREE.notify_up_to(1);
@@ -1070,6 +1109,7 @@ thread_local! {
         std::cell::RefCell::new([RefusalSpin { epoch: 0, streak: 0 }; REFUSAL_KINDS])
     };
     static REFUSAL_SPIN_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RETRY_BURST: std::cell::Cell<RetryBurst> = const { std::cell::Cell::new(RetryBurst::EMPTY) };
 }
 
 fn reset_refusal_spin() {
@@ -1124,9 +1164,12 @@ fn backoff_refusal_with_hook(
         }
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    if !should_wait {
+    let mut burst = RETRY_BURST.get();
+    if !should_wait && !burst.refused(std::time::Instant::now()) {
+        RETRY_BURST.set(burst);
         return None;
     }
+    RETRY_BURST.set(RetryBurst::EMPTY);
     Some(kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait))
 }
 
@@ -2062,6 +2105,30 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, r_zero),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    #[test]
+    fn refusal_backoff_expires_between_bursts_and_resets_after_wait() {
+        let mut burst = RetryBurst::EMPTY;
+        let start = Instant::now();
+        for now in [start, start + RetryBurst::WINDOW] {
+            for _ in 1..RetryBurst::LIMIT {
+                assert!(!burst.refused(now));
+            }
+        }
+        assert!(burst.refused(start + RetryBurst::WINDOW));
+        assert!(!burst.refused(start + RetryBurst::WINDOW));
+    }
+
+    #[test]
+    fn refusal_backoff_whole_pages_signal_all_runs_and_partial_frees_only_matching_runs() {
+        let signal = FreeSignal::<3>::new();
+        signal.notify_up_to(2);
+        assert_eq!([signal.epoch(0), signal.epoch(1), signal.epoch(2)], [1, 1, 0]);
+        signal.notify_up_to(3);
+        assert_eq!([signal.epoch(0), signal.epoch(1), signal.epoch(2)], [2, 2, 1]);
+        let end = signal.wait_timeout_with_hook(2, 0, Duration::from_millis(1), || panic!("missed free"));
+        assert_eq!(end, WaitEnd::Freed);
     }
 
     #[test]
