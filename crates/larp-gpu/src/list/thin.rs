@@ -47,6 +47,7 @@
 //! translation).
 
 use super::*;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -167,7 +168,7 @@ unsafe fn com_release(ptr: This) {
     release(ptr);
 }
 
-fn release_refs(refs: Vec<usize>) {
+fn release_refs(refs: impl IntoIterator<Item = usize>) {
     for ptr in refs {
         // SAFETY: every entry came from `Front::retain`, which called `com_add_ref`.
         unsafe { com_release(ptr as This) };
@@ -184,9 +185,9 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    /// Recent pins across chunks. A collision only takes another reference.
+    /// All pins remain owned by the front or recording until CLOSE or leave.
+    recent_refs: [usize; 8],
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -210,13 +211,14 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        let slot = (addr >> 4 ^ addr >> 9) & (self.recent_refs.len() - 1);
+        if addr == self.recent_refs[slot] {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+        self.recent_refs[slot] = addr;
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -237,11 +239,8 @@ impl Front {
             }
         }
         self.words.clear();
-        self.last_ref = 0;
-        let refs = std::mem::take(&mut self.refs);
-        if !refs.is_empty() {
-            release_refs(refs);
-        }
+        self.recent_refs.fill(0);
+        release_refs(self.refs.drain(..));
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -298,13 +297,13 @@ impl Front {
         }
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
-        let refs = std::mem::take(&mut self.refs);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
             inner.advance(&recording.handed);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
+            if !self.refs.is_empty() {
+                // Keep the front's allocation for the next chunk.
+                inner.refs.append(&mut self.refs);
             }
             !std::mem::replace(&mut inner.scheduled, true)
         };
@@ -445,9 +444,9 @@ fn give_back_to(streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 
-// Only yield between complete chunks. While a submission is blocked, check
-// twice as often, without taking the ready lock on the ordinary path.
-const WORKER_QUANTUM: usize = 2;
+// Ordinary hand-offs stay FIFO. A worker draining a long background list
+// checks for blocked submissions only between complete chunks (VODKA #811).
+const WORKER_QUANTUM: usize = 4;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn early_priority() -> bool {
@@ -475,35 +474,14 @@ impl Drop for Submission {
     }
 }
 
-// Start long backlogs early so a single translator is less likely to hold
-// up the end of a batch. Only inspect a worker wave under the queue lock.
-// These counters are hints. Never take an inner lock while holding READY.
-fn take_wave(ready: &mut VecDeque<Arc<Recording>>, first: usize, required: bool) -> Option<Arc<Recording>> {
-    let mut best = first;
-    let mut largest = 0;
-    for (i, r) in ready.iter().enumerate().skip(first).take(6) {
-        if required && i != first && !r.required.load(Acquire) {
-            continue;
-        }
-        if r.waiters.load(Relaxed) != 0 {
-            best = i;
-            break;
-        }
-        let pending = r.handed.load(Relaxed).saturating_sub(r.translated.load(Relaxed));
-        if pending > largest {
-            best = i;
-            largest = pending;
-        }
-    }
-    ready.remove(best)
+fn take_required(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
+    let index = ready.iter().position(|r| r.required.load(Acquire))?;
+    ready.remove(index)
 }
 
-fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool, balance: bool) -> Option<Arc<Recording>> {
-    if submitting && let Some(first) = ready.iter().position(|r| r.required.load(Acquire)) {
-        return if balance { take_wave(ready, first, true) } else { ready.remove(first) };
-    }
-    if balance && ready.len() > 1 {
-        return take_wave(ready, 0, false);
+fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool) -> Option<Arc<Recording>> {
+    if submitting && let Some(required) = take_required(ready) {
+        return Some(required);
     }
     ready.pop_front()
 }
@@ -515,8 +493,7 @@ fn handoff(
     if current.required.load(Acquire) || current.waiters.load(Acquire) != 0 {
         return None;
     }
-    let first = ready.iter().position(|r| r.required.load(Acquire))?;
-    let next = take_wave(ready, first, true)?;
+    let next = take_required(ready)?;
     ready.push_back(current.clone());
     Some(next)
 }
@@ -851,15 +828,11 @@ fn start() {
             crate::host::thread_cpu::worker_started(i);
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
-            let prioritize = early_priority();
-            // Alternate with the oldest eligible job to bound starvation.
-            let mut balance = i.is_multiple_of(2);
             loop {
                 let mut recording = {
                     let mut ready = held(&READY);
                     loop {
-                        if let Some(r) = take_ready(&mut ready, SUBMITTING.load(Acquire) != 0, prioritize && balance) {
-                            balance = !balance;
+                        if let Some(r) = take_ready(&mut ready, SUBMITTING.load(Acquire) != 0) {
                             break r;
                         }
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
@@ -1413,10 +1386,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // SAFETY: as above.
     let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
     let f = front(this);
-    let mut heads: Vec<u64> = Vec::with_capacity(gs.len());
-    let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
+    // Inline the common small barrier sets on both sides of the stream.
+    let mut args = SmallVec::<[u64; 8]>::with_capacity(gs.len() + 2);
+    args.extend_from_slice(&[u64::from(count), 1]);
+    let mut blobs = SmallVec::<[&[u8]; 8]>::with_capacity(gs.len());
     for g in gs {
-        heads.push(u64::from(g.kind) | u64::from(g.count) << 32);
+        args.push(u64::from(g.kind) | u64::from(g.count) << 32);
         let size = group_record_size(g.kind).unwrap_or(0);
         let bytes = bytes_of(g.records, size * g.count as usize);
         // Retain every `ID3D12Resource*` referenced by texture (offset 24, stride 64)
@@ -1436,8 +1411,6 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         }
         blobs.push(bytes);
     }
-    let mut args = vec![u64::from(count), 1];
-    args.extend_from_slice(&heads);
     f.put_with(BARRIER_GROUPS, &args, &blobs);
 }
 
@@ -1630,13 +1603,89 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
     })
 }
 
+// Only root setters can share this lock. No draw, barrier, upload, reset,
+// pipeline change or other command can be consumed by the binding loop.
+#[derive(Debug, PartialEq)]
+enum Binding<'a> {
+    Table(bool, u32, u64, Option<u64>),
+    View(bool, u32, u64, u64),
+    Constant(bool, u32, u32, u32),
+    Constants(bool, u32, &'a [u32], u32),
+}
+
+impl<'a> Binding<'a> {
+    #[inline]
+    fn decode(op: u64, w: &'a [u64]) -> Option<Self> {
+        const CC: u64 = Plain::COMPUTE_CONSTANT as u64;
+        const GC: u64 = Plain::GRAPHICS_CONSTANT as u64;
+        const CV: u64 = Plain::COMPUTE_VIEW as u64;
+        const GV: u64 = Plain::GRAPHICS_VIEW as u64;
+        match op {
+            TABLE => Some(Self::Table(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], (w[0] & 2 != 0).then_some(w[2]))),
+            ROOT_VIEW => Some(Self::View(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], w[2])),
+            // Diagnostic builds record these two calls at the original entry points.
+            CV | GV if !cfg!(feature = "diagnostics") => Some(Self::View(op == CV, w[0] as u32, w[1], 0)),
+            CC | GC => Some(Self::Constant(op == CC, w[0] as u32, w[1] as u32, w[2] as u32)),
+            COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => {
+                let count = w[1] as usize;
+                let data = &w[2..];
+                assert!(count.div_ceil(2) <= data.len());
+                // SAFETY: put_with copied count u32s to aligned u64 storage.
+                // Exclude any padding in the final word and borrow only for 'a.
+                let values = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u32>(), count) };
+                Some(Self::Constants(op == COMPUTE_CONSTANTS, w[0] as u32, values, (w[0] >> 32) as u32))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn apply(self, s: &mut crate::draw::State) {
+        match self {
+            Self::Table(compute, slot, handle, layout) => s.set_table_noted(compute, slot, handle, layout),
+            Self::View(compute, slot, address, size) => s.set_view(compute, slot, address, size),
+            Self::Constant(compute, slot, value, offset) => s.set_constants(compute, slot, &[value], offset),
+            Self::Constants(compute, slot, values, offset) => s.set_constants(compute, slot, values, offset),
+        }
+    }
+}
+
+#[inline]
+fn following_bindings<'a>(
+    input: &mut std::iter::Peekable<impl Iterator<Item = (u64, &'a [u64])>>,
+    calls: &mut u64,
+    mut apply: impl FnMut(Binding<'a>),
+) {
+    // Leave every 64th call for the outer abandonment check.
+    while *calls % 64 != 63 {
+        let Some(&(op, words)) = input.peek() else { break };
+        let Some(binding) = Binding::decode(op, words) else { break };
+        input.next();
+        *calls += 1;
+        apply(binding);
+    }
+}
+
+#[repr(align(64))]
+struct SavedLocks(AtomicU64);
+static SAVED_LOCKS: [SavedLocks; SHARDS] = [const { SavedLocks(AtomicU64::new(0)) }; SHARDS];
+
+pub(crate) fn binding_stats() {
+    let avoided: u64 = SAVED_LOCKS.iter().map(|s| s.0.swap(0, Relaxed)).sum();
+    if avoided != 0 {
+        tracing::info!(avoided, "command translation: state locks avoided by batching root bindings");
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
-    for (op, w) in commands(stream) {
+    let mut saved = 0;
+    let mut input = commands(stream).peekable();
+    while let Some((op, w)) = input.next() {
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
@@ -1653,6 +1702,15 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             continue;
         }
         if skip && op != CLOSE && op != RESET {
+            continue;
+        }
+        if let Some(first) = Binding::decode(op, w) {
+            let before = calls;
+            with_state(list, |_, s| {
+                first.apply(s);
+                following_bindings(&mut input, &mut calls, |binding| binding.apply(s));
+            });
+            saved += calls - before;
             continue;
         }
         if run_plain(op, list, w) {
@@ -1678,7 +1736,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     super::barrier_groups(list, n as u32, std::ptr::null());
                     continue;
                 }
-                let mut groups: Vec<Group> = Vec::with_capacity(n);
+                let mut groups = SmallVec::<[Group; 8]>::with_capacity(n);
                 let mut from = 2 + n;
                 for k in 0..n {
                     let head = w[2 + k];
@@ -1693,22 +1751,6 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
             HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            TABLE => {
-                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
-                let (handle, layout) = (w[1], noted.then_some(w[2]));
-                with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
-            }
-            ROOT_VIEW => {
-                let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
-                let (address, size) = (w[1], w[2]);
-                with_state(list, |_, s| s.set_view(compute, slot, address, size));
-            }
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
             VERTEX_BUFFERS => {
                 let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
@@ -1754,6 +1796,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             }
             _ => {}
         }
+    }
+    if saved != 0 {
+        SAVED_LOCKS[SHARD.get()].0.fetch_add(saved, Relaxed);
     }
     (calls, closed)
 }
@@ -1836,6 +1881,56 @@ const MINE: [(usize, *const ()); 56] = [
     (73, super::ignored_state as *const ()),
     (124, super::ignored_state as *const ()),
 ];
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    #[test]
+    fn packed_bindings_preserve_sizes_offsets_and_order() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        front.put(TABLE, &[3 | 5 << 32, 100, 42]);
+        front.put(ROOT_VIEW, &[4 << 32, 0x1_0000_0000, 512]);
+        front.put(Plain::COMPUTE_CONSTANT as u64, &[3, 123, 9]);
+        let data = [4u32, 5, 6];
+        front.put_with(GRAPHICS_CONSTANTS, &[2 | 1 << 32, 3], &[bytes_of(data.as_ptr(), 3)]);
+        front.put_with(COMPUTE_CONSTANTS, &[6, 0], &[&[]]);
+        front.put(TABLE, &[0, 76, 1234]);
+        let mut input = commands(&front.words).peekable();
+        assert_eq!(input.next().unwrap().0, RESET);
+        let mut seen = Vec::new();
+        let mut calls = 1;
+        following_bindings(&mut input, &mut calls, |b| seen.push(b));
+        assert_eq!(calls, 7);
+        assert_eq!(seen, [
+            Binding::Table(true, 5, 100, Some(42)),
+            Binding::View(false, 4, 0x1_0000_0000, 512),
+            Binding::Constant(true, 3, 123, 9),
+            Binding::Constants(false, 2, &data, 1),
+            Binding::Constants(true, 6, &[], 0),
+            Binding::Table(false, 0, 76, None),
+        ]);
+        assert!(input.next().is_none());
+    }
+
+    #[test]
+    fn batches_stop_before_other_commands_and_abandonment_polls() {
+        let w = &[0u64, 123, 4][..];
+        for stop in [RESET, CLOSE, BARRIER, BARRIER_GROUPS, UPLOAD, Plain::DRAW as u64,
+            Plain::DISPATCH as u64, Plain::SET_PIPELINE as u64, Plain::COPY_BUFFER as u64] {
+            let mut input = [(ROOT_VIEW, w), (ROOT_VIEW, w), (stop, w), (ROOT_VIEW, w)].into_iter().peekable();
+            let mut calls = 62;
+            following_bindings(&mut input, &mut calls, |_| {});
+            assert_eq!(calls, 63);
+            assert_eq!(input.next().unwrap().0, ROOT_VIEW);
+            calls += 1;
+            following_bindings(&mut input, &mut calls, |_| panic!("crossed command boundary"));
+            assert_eq!(input.next().unwrap().0, stop);
+            assert_eq!(input.next().unwrap().0, ROOT_VIEW);
+        }
+    }
+}
 
 #[cfg(test)]
 mod pool_tests {
@@ -2048,6 +2143,12 @@ mod upload_tests {
         // Repeated consecutive bind is deduplicated (still 1 retained ref).
         super::set_pipeline(this, dummy);
         assert_eq!(list.thin.refs.len(), 1);
+        // The pin moved to the recording. Rebinding in another chunk
+        // must keep it alive without taking another reference.
+        super::held(&list.thin.recording.as_ref().unwrap().inner).scheduled = true;
+        list.thin.hand_over();
+        list.thin.retain(dummy);
+        assert!(list.thin.refs.is_empty());
 
         // Simulate title releasing its own reference while the deferred recording is still live!
         assert_eq!(dummy_release(dummy), 1);
@@ -2055,6 +2156,7 @@ mod upload_tests {
 
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
+        assert_eq!(list.thin.recent_refs, [0; 8]);
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
     }
 
@@ -2101,27 +2203,19 @@ mod priority_tests {
     use super::*;
 
     #[test]
-    fn balance_uses_remaining_chunks_within_priority_and_keeps_a_fifo_turn() {
-        let job = |handed, translated, required| {
-            let r = Arc::new(Recording::new(0));
-            r.required.store(required, Release);
-            r.handed.store(handed, Release);
-            r.translated.store(translated, Release);
-            r
-        };
-        let a = job(12, 11, true);
-        let b = job(6, 0, true);
-        let c = job(20, 0, false);
-        let d = job(5, 0, true);
-        let mut q = VecDeque::from([c.clone(), a.clone(), b.clone(), d.clone()]);
-        assert!(Arc::ptr_eq(&take_ready(&mut q, true, true).unwrap(), &b));
-        assert!(Arc::ptr_eq(&take_ready(&mut q, true, false).unwrap(), &a));
-        assert!(Arc::ptr_eq(&take_ready(&mut q, true, true).unwrap(), &d));
-        q.push_front(a.clone());
-        assert!(Arc::ptr_eq(&take_ready(&mut q, false, true).unwrap(), &c));
-        q.push_front(b.clone());
-        a.waiters.store(1, Release);
-        assert!(Arc::ptr_eq(&take_ready(&mut q, false, true).unwrap(), &a));
+    fn backlog_size_cannot_reorder_jobs_of_equal_priority() {
+        assert_eq!(WORKER_QUANTUM, 4);
+        for required in [false, true] {
+            let first = Arc::new(Recording::new(0));
+            let long = Arc::new(Recording::new(0));
+            first.required.store(required, Release);
+            long.required.store(required, Release);
+            first.handed.store(1, Release);
+            long.handed.store(60, Release);
+            let mut queue = VecDeque::from([first.clone(), long.clone()]);
+            assert!(Arc::ptr_eq(&take_ready(&mut queue, required).unwrap(), &first));
+            assert!(Arc::ptr_eq(&take_ready(&mut queue, required).unwrap(), &long));
+        }
     }
 
     #[test]
@@ -2135,11 +2229,11 @@ mod priority_tests {
         let mut queue = VecDeque::from([a.clone(), b.clone(), c.clone(), d.clone()]);
         let mut fifo = queue.clone();
         for expected in [&b, &d, &a, &c] {
-            assert!(Arc::ptr_eq(&take_ready(&mut queue, true, true).unwrap(), expected));
+            assert!(Arc::ptr_eq(&take_ready(&mut queue, true).unwrap(), expected));
         }
         assert!(queue.is_empty());
         for expected in [&a, &b, &c, &d] {
-            assert!(Arc::ptr_eq(&take_ready(&mut fifo, false, false).unwrap(), expected));
+            assert!(Arc::ptr_eq(&take_ready(&mut fifo, false).unwrap(), expected));
         }
     }
 

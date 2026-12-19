@@ -30,7 +30,7 @@ On 12-thread Intel systems, normal **Play** with the above configuration at 1920
 
 This configuration sets `LARP_FG_FENCE_CAP=adaptive`. Initially each game update waits for the latest GPU frame. After two consecutive one-second intervals with repeated waits, FPS below target and enough GPU and memory headroom, the game can start one update earlier. This may increase input latency by up to one frame. The tighter limit returns under pressure, after a history reset or long pause, or when the render rate holds near 30 FPS. Resource fences remain active at both limits.
 
-The workers alternate between the oldest eligible list and a short scan for longer backlogs. Lists blocking submission still take priority. The renderer skips unused vertex slots and reuses identical GPU constant copies within a single draw or dispatch. The log reports avoided copies when present.
+The workers take queued lists in arrival order within each priority. Lists blocking submission take priority. Background workers check for a handoff every four chunks. Consecutive shader bindings share a state lock, preserving their order. The log reports how many lock acquisitions this avoided per interval. The renderer skips unused vertex slots and reuses identical GPU constant copies within a single draw or dispatch.
 
 Adaptive sync tolerates a single GPU load spike just below 98% when waits are short. It returns to one frame immediately at 98% or if the older frame blocks for two frame periods. A GPU-heavy scene at one frame no longer restarts the cooldown every second. The adaptive log includes the sampled render rate and estimated GPU load.
 

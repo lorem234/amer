@@ -17133,6 +17133,7 @@ impl Meter {
         crate::nullviews::line(frames);
         let busy = card_clock_line(frames, ms);
         crate::dlssfg::sync_second(frames, fps, busy);
+        crate::list::binding_stats();
         let reused = REUSED_CONSTANT_COPIES.swap(0, Ordering::Relaxed);
         if reused != 0 {
             tracing::info!(reused, "GPU constant copies avoided within draw or dispatch binds");
