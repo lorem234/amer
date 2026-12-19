@@ -51,14 +51,18 @@ jobs:
           LARP_LOREN_PROFILE: '1'
         run: |
           cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests:: frame::tests:: texture_at_cache_tests:: sendprep::tests:: thin::adapt::tests:: thin::priority_tests:: thin::upload_tests:: thin::pool_tests:: submitahead::tests:: reflex_sleeps_ queued_wait_and_signal_retain_fence thread_cpu::tests:: play_profile::tests:: overlap::tests:: copy_ring_tests:: hudless::tests:: retain_complete_chain mips::kept_cap_tests:: mips::upload_image_tests::
+      - name: Test integer shader recovery and raw buffer bounds
+        run: cargo test --locked -p larp-shader --lib -- loren_integer_recovery coalesce_raw_loads_unwraps_bounded_umin wide_alignment_safe_umin
       - name: Test VRAM accounting, upload lookups and texture streaming
         run: |
-          cargo test --locked -p larp-gpu --lib -- memory_budget::tests:: upload_index::tests:: keptagain::tests:: elastic_cap_preserves_6gb_and_protects_8gb_headroom meeting_keeps_the_predecessor_rule_and_key_order small_stream_ auto_stream_budget the_elastic_budget elastic_rescale wanted_tests refusal_backoff heaps::tests:: pieces::tests:: sparse::span_tests:: prewarm_charges_only_new_work a_kept_pipeline_is_never_passed_over_by_the_manifest
+          cargo test --locked -p larp-gpu --lib -- binding_batch_preserves structure_runs_keep layout_cache_tests:: memory_budget::tests:: upload_index::tests:: keptagain::tests:: elastic_cap_preserves_6gb_and_protects_8gb_headroom meeting_keeps_the_predecessor_rule_and_key_order small_stream_ auto_stream_budget the_elastic_budget elastic_rescale wanted_tests refusal_backoff heaps::tests:: pieces::tests:: sparse::span_tests:: prewarm_charges_only_new_work a_kept_pipeline_is_never_passed_over_by_the_manifest
 
   windows:
     runs-on: windows-2025
     timeout-minutes: 60
     env:
+      CARGO_PROFILE_RELEASE_LTO: fat
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
       RUSTFLAGS: -C target-cpu=x86-64-v3
       LARP_BUILD: 5.2.8.1-loren
       LARP_COMMIT: ${{ github.sha }}
@@ -77,7 +81,7 @@ jobs:
             !target/release/*.pdb
             !target/release/deps/*.exe
             !target/release/deps/*.pdb
-          key: windows-2025-release-v1-${{ env.RUSTFLAGS }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', '**/Cargo.toml') }}
+          key: windows-2025-release-v2-${{ env.RUSTFLAGS }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', '**/Cargo.toml') }}
       - name: Compile isolated launcher
         shell: powershell
         run: ./launcher/build-gui.ps1 -OutputPath "$pwd/dist/AmerLoren.exe"

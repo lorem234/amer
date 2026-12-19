@@ -2292,6 +2292,14 @@ impl Module {
                         *changed = true;
                         None
                     }
+                    // A bounded offset below the stride is already the remainder.
+                    // Keep variable, zero and potentially wrapping divisors intact.
+                    (Bin::UDiv | Bin::URem, None, Some(k))
+                        if bits == 32 && k > 1 && !k.is_power_of_two()
+                            && u64::from(self.u32_upper_bound(a, self.find_func("dx.op.binary.i32"), 5)) < k =>
+                    {
+                        Some(if matches!(op, Bin::UDiv) { self.i32(0) } else { a })
+                    }
                     (Bin::UDiv, None, Some(k)) if k > 1 && k.is_power_of_two() && k.trailing_zeros() < bits => {
                         let sh = self.k(ty, bits, u64::from(k.trailing_zeros()));
                         self.insts[i as usize].op = Op::Bin(Bin::LShr, a, sh);
@@ -2872,6 +2880,23 @@ impl Module {
             }
             Op::Call(f, ref args) => {
                 let fname = self.funcs[f as usize].name.as_str();
+                // Recover low-bit masks in the ordinary integer folder. Do not
+                // change signed extracts, dynamic widths or shifted fields.
+                if fname == "dx.op.tertiary.i32"
+                    && let &[opcode, width, offset, value] = args.as_slice()
+                    && self.int_k(opcode) == Some((32, 52))
+                    && self.int_k(offset) == Some((32, 0))
+                    && let Some((32, n @ 1..=31)) = self.int_k(width)
+                {
+                    let mask = (1u32 << n) - 1;
+                    if self.known_zero_u32(value, 5) | mask == u32::MAX {
+                        return Some(value);
+                    }
+                    let m = self.i32(mask);
+                    self.insts[i as usize].op = Op::Bin(Bin::And, value, m);
+                    *changed = true;
+                    return None;
+                }
                 if fname == "dx.op.binary.i32"
                     && let [op_v, a, b] = args.as_slice()
                     && let Some((_, code)) = self.int_k(*op_v)
@@ -14717,6 +14742,39 @@ mod tests {
             "first two loads should coalesce while u32::MAX - 3 stops without overflow: {loads:?}"
         );
         m.optimise(ALL);
+    }
+
+    #[test]
+    fn loren_integer_recovery_keeps_unproven_bounds() {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let ty = s.t.i32;
+        let x = s.m.undef(ty);
+        let zero = s.m.i32(0);
+        let eight = s.m.i32(8);
+        let mask = s.m.i32(255);
+        let stride = s.m.i32(300);
+        let small = s.m.bin(b, Bin::And, x, mask);
+        let field = s.op(b, "tertiary.i32", Attr::ReadNone, ty, 52, &[eight, zero, small]);
+        let shifted = s.op(b, "tertiary.i32", Attr::ReadNone, ty, 52, &[eight, eight, small]);
+        let extract = s.op(b, "tertiary.i32", Attr::ReadNone, ty, 52, &[eight, zero, x]);
+        let quotient = s.m.bin(b, Bin::UDiv, small, stride);
+        let remainder = s.m.bin(b, Bin::URem, small, stride);
+        let boundary = s.m.bin(b, Bin::URem, small, mask);
+        let effects = s.m.effects();
+        for (v, expected) in [(field, Some(small)), (shifted, None), (quotient, Some(zero)),
+                              (remainder, Some(small)), (boundary, None)] {
+            let V::Inst(i) = v else { panic!() };
+            let mut changed = false;
+            assert_eq!(s.m.simplify(i, &effects, &mut changed), expected);
+            assert!(!changed);
+        }
+        let V::Inst(i) = extract else { panic!() };
+        let mut changed = false;
+        assert_eq!(s.m.simplify(i, &effects, &mut changed), None);
+        assert!(changed);
+        assert!(matches!(s.m.insts[i as usize].op, Op::Bin(Bin::And, a, m) if a == x && m == mask));
     }
 
     #[test]

@@ -3999,12 +3999,25 @@ fn create() -> windows::core::Result<Host> {
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
-        // The runtime's background work (the driver compiling shaders again
-        // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
+        // Apply to this device only. Retain driver measurements and leave capture
+        // sessions alone. No registry edits or cache deletion in the runtime.
+        if native && !pix && !crate::pix::capturing()
+            && std::env::var_os("LARP_LOREN_PROFILE").is_some_and(|v| v == "1")
+            && !std::env::var_os("LARP_D3D_BG_WORK").is_some_and(|v| v == "1")
+        {
+            match device.cast::<ID3D12Device6>() {
+                Ok(dev6) => match dev6.SetBackgroundProcessingMode(
+                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                    D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                    None,
+                    None,
+                ) {
+                    Ok(()) => tracing::info!("Loren: D3D12 background processing disabled for this device"),
+                    Err(e) => tracing::warn!(error = %e, "Loren: D3D12 background control failed, check Windows Developer Mode"),
+                },
+                Err(e) => tracing::warn!(error = %e, "Loren: ID3D12Device6 unavailable, keeping driver defaults"),
+            }
+        }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();

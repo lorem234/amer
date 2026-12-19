@@ -375,6 +375,29 @@ impl Runs {
     /// The first free run of `len` bytes.
     fn take(&mut self, len: u64) -> Option<u64> {
         let (&at, &free) = self.0.iter().find(|e| *e.1 >= len)?;
+        self.claim(at, free, len)
+    }
+
+    // Prefer a tight hole for BLAS allocations. Bound the extra scan even
+    // on sparse slabs and fall back to the ordinary first fit if necessary.
+    fn take_structure(&mut self, len: u64) -> Option<u64> {
+        let mut runs = self.0.iter();
+        let (&first_at, &first_free) = runs.find(|e| *e.1 >= len)?;
+        let (mut at, mut free) = (first_at, first_free);
+        if free > len {
+            for (&offset, &size) in runs.take(4) {
+                if size >= len && size < free {
+                    (at, free) = (offset, size);
+                    if size == len {
+                        break;
+                    }
+                }
+            }
+        }
+        self.claim(at, free, len)
+    }
+
+    fn claim(&mut self, at: u64, free: u64, len: u64) -> Option<u64> {
         self.0.remove(&at);
         if free > len {
             self.0.insert(at + len, free - len);
@@ -397,6 +420,20 @@ impl Runs {
         }
         self.0.insert(from, n);
     }
+}
+
+#[test]
+fn structure_runs_keep_large_holes_and_coalesce() {
+    let mut r = Runs::new(2048);
+    assert_eq!(r.take(1536), Some(0));
+    r.give(0, 1024);
+    assert_eq!(r.take_structure(512), Some(1536));
+    assert_eq!(r.take_structure(1024), Some(0));
+    assert_eq!(r.take_structure(256), None);
+    r.give(0, 1024);
+    r.give(1536, 512);
+    r.give(1024, 512);
+    assert_eq!(r.take_structure(2048), Some(0));
 }
 
 /// The pool's ranges: free ones by offset, and what is in use (for the report).
@@ -1620,7 +1657,12 @@ impl Lease {
         let found = if len > SLAB_OWN {
             None
         } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+            s.by_id.iter_mut().find_map(|(&id, b)| {
+                if b.len - b.used < len {
+                    return None;
+                }
+                b.free.take_structure(len).map(|at| (id, at))
+            })
         };
         let (id, at) = match found {
             Some(f) => f,

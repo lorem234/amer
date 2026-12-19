@@ -25,4 +25,9 @@ AMER is built on top of the work of upstream developers and community contributo
 - **NVIDIA DLSS / AMD FSR / Intel XeSS** — Proprietary vendor libraries owned by NVIDIA, AMD, and Intel; downloaded on demand by the launcher with SHA-256 verification and not redistributed in release archives.
 - **[dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker)** (MIT License) — Optional Multi-Frame Generation unlocker; downloaded on demand with SHA-256 verification and not redistributed in release archives.
 
+### Loren performance work
+
+- [VCRR v0.4.0](https://github.com/sh4rron/vcrr/tree/v0.4.0) contributed the bounded texture layout cache and tests, adapted here for Loren's mip handling.
+- [Bandaid 0.0.3](https://github.com/dasidk/bandaid/tree/0.0.3) and [LMB v0.7.0 experimental](https://github.com/larp-more-better/larp-more-better/tree/v0.7.0-experimental) informed the per-device Direct3D background control and shader optimization work.
+
 If any attribution was missed, please open an issue on [MorizBrasco/amer](https://github.com/MorizBrasco/amer) and it will be added right away.
