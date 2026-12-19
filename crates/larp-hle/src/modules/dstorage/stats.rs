@@ -50,11 +50,15 @@ mod off {
 
     /// Shared by the batch. Status latency includes work before the marker.
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp(Option<std::time::Instant>);
+    pub(crate) struct Stamp(std::time::Instant);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp(play_profile::start())
+            Stamp(std::time::Instant::now())
+        }
+
+        pub(crate) fn age_ms(self) -> u128 {
+            self.0.elapsed().as_millis()
         }
     }
 
@@ -68,11 +72,11 @@ mod off {
         value
     }
     pub(crate) fn started(queued: Stamp) {
-        play_profile::QUEUED.finish(queued.0);
+        if play_profile::enabled() { play_profile::QUEUED.finish(Some(queued.0)); }
     }
     pub(crate) fn finished(_: &super::super::Request, _: Served) {}
     pub(crate) fn status_written(submitted: Stamp) {
-        play_profile::STATUS.finish(submitted.0);
+        if play_profile::enabled() { play_profile::STATUS.finish(Some(submitted.0)); }
     }
     pub(crate) fn depth(_: usize) {}
     pub(crate) fn refused() {
@@ -99,6 +103,10 @@ mod on {
     impl Stamp {
         pub(crate) fn now() -> Stamp {
             Stamp(Instant::now())
+        }
+
+        pub(crate) fn age_ms(self) -> u128 {
+            self.0.elapsed().as_millis()
         }
     }
 

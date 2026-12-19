@@ -75,6 +75,11 @@ pub(crate) static BACKOFF: Timing = Timing::NEW;
 pub(crate) static DISCARD: Timing = Timing::NEW;
 pub(crate) static PAGER_LOCK: Timing = Timing::NEW;
 pub static STAGING_BLOCKED: AtomicU64 = AtomicU64::new(0);
+pub static NORMAL_READS: AtomicU64 = AtomicU64::new(0);
+pub static SHORT_STARTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static RETAINED_MIPS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MAPPED_RETRIES: AtomicU64 = AtomicU64::new(0);
+pub static LANDING: Timing = Timing::NEW;
 pub(crate) static BUDGET_REFUSED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ROOM_REFUSED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MAPS_RESCUED: AtomicU64 = AtomicU64::new(0);
@@ -86,6 +91,7 @@ pub(crate) fn report() {
     for (label, timing) in [
         ("pager_lock", &PAGER_LOCK), ("backoff", &BACKOFF), ("discard_wait", &DISCARD),
         ("queue_full", &QUEUE_FULL), ("queued", &QUEUED), ("read", &READ), ("status", &STATUS),
+        ("mip_landing", &LANDING),
     ] {
         let x = timing.take();
         if x.count != 0 || x.ms > 0.0 {
@@ -95,6 +101,8 @@ pub(crate) fn report() {
     tracing::info!(
         budget_refused = BUDGET_REFUSED.swap(0, Relaxed), arena_refused = ROOM_REFUSED.swap(0, Relaxed),
         multi_maps_rescued = MAPS_RESCUED.swap(0, Relaxed), idle_card_bytes_released = IDLE_CARD_BYTES.swap(0, Relaxed),
+        normal_priority_reads = NORMAL_READS.swap(0, Relaxed), expedited_reads = SHORT_STARTS.swap(0, Relaxed),
+        retained_mip_chains = RETAINED_MIPS.swap(0, Relaxed), mapped_geometry_retries = MAPPED_RETRIES.swap(0, Relaxed),
         backoff_timeouts = TIMEOUTS.swap(0, Relaxed), staging_blocked = STAGING_BLOCKED.swap(0, Relaxed),
         "streaming profile (count/total_ms/max_ms/at_least_2ms): {}", parts.join(" ")
     );

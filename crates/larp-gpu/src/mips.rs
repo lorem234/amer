@@ -1788,6 +1788,16 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
+    // An incomplete replacement must not displace a valid chain. The
+    // pending uploads target c.hosted, not the published resource. Its
+    // queued ops retain it until the upload is safe to release. Keep the
+    // old store reference and allow the next complete change to publish.
+    if retain_complete_chain(whole, r.shown_whole, r.shown.is_some()) {
+        if crate::play_profile::enabled() {
+            crate::play_profile::RETAINED_MIPS.fetch_add(1, Relaxed);
+        }
+        return;
+    }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -1799,6 +1809,19 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     r.shown = Some((c.first, shape, hosted));
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
+}
+
+fn retain_complete_chain(replacement_whole: bool, current_whole: bool, shown: bool) -> bool {
+    shown && current_whole && !replacement_whole
+}
+
+#[cfg(test)]
+#[test]
+fn retain_complete_chain_only_until_a_valid_replacement_arrives() {
+    assert!(retain_complete_chain(false, true, true));
+    assert!(!retain_complete_chain(true, true, true));
+    assert!(!retain_complete_chain(false, false, true));
+    assert!(!retain_complete_chain(false, true, false));
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture

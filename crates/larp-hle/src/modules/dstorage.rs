@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -503,6 +502,8 @@ struct Lanes {
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
+    /// Successful weighted starts still owed after a short batch jumped ahead.
+    weighted_due: u8,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -611,6 +612,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
                     blocked: None,
+                    weighted_due: 0,
                     clock: [0; 4],
                     now: 0,
                     lane_now: [0; 4],
@@ -631,9 +633,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             .unwrap_or(default_workers);
         let started = (0..workers)
             .filter(|i| {
+                let index = *i;
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, index))
                     .is_ok()
             })
             .count();
@@ -673,17 +676,26 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// Keep four of six workers in the background even under sustained load.
+/// Hysteresis avoids toggling priority on every small burst of reads.
+fn normal_priority(index: usize, normal: bool, age_ms: u128) -> bool {
+    index < 2 && age_ms >= if normal { 2 } else { 8 }
+}
+
+fn set_storage_priority(normal: bool) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    // SAFETY: only this storage worker, using its pseudo-handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+}
+
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, index: usize) {
     crate::modules::placement::slow_thread();
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
-    }
+    let mut normal = !set_storage_priority(false);
+    let profile = larp_gpu::play_profile::enabled();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -691,6 +703,15 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        if index < 2 {
+            let wanted = normal_priority(index, normal, job.queued.age_ms());
+            if wanted != normal && set_storage_priority(wanted) {
+                normal = wanted;
+            }
+            if normal && profile {
+                larp_gpu::play_profile::NORMAL_READS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
@@ -709,7 +730,11 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
+            let start = if matches!(&into, Destination::Buffer(_)) {
+                larp_gpu::play_profile::start()
+            } else { None };
             larp_gpu::mips::landed(into, result.is_ok());
+            larp_gpu::play_profile::LANDING.finish(start);
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
@@ -796,6 +821,36 @@ impl Lanes {
             }
             bypass_id
         };
+        // Let a short, equally or more important lane reach its completion
+        // marker before a bulk lane. Never reorder reads within a lane,
+        // extend a staging bypass, or advance more than one in four starts.
+        // Status sequence distance is a conservative bound on remaining reads.
+        let id = if self.weighted_due == 0 && self.blocked.is_none()
+            && id == winner_id && self.lanes.len() > 1
+        {
+            let class = self.lanes.get(&id)?.class;
+            let finish = self.lanes.iter().filter_map(|(&lane_id, lane)| {
+                let (seq, req, _, _) = lane.reads.front()?;
+                let (marker, _) = lane.statuses.front()?;
+                let left = marker.checked_sub(*seq)?;
+                if lane.class < class || !(1..=4).contains(&left)
+                    || req.source_size > 256 << 10 || !fits(staging_bytes(req))
+                {
+                    return None;
+                }
+                Some(((std::cmp::Reverse(lane.class), left, *seq), lane_id))
+            }).min_by_key(|&(rank, _)| rank);
+            finish.map_or(id, |(_, lane)| lane)
+        } else { id };
+        let expedited = id != winner_id && self.blocked.is_none();
+        if expedited {
+            self.weighted_due = 3;
+            if larp_gpu::play_profile::enabled() {
+                larp_gpu::play_profile::SHORT_STARTS.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            self.weighted_due = self.weighted_due.saturating_sub(1);
+        }
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
@@ -803,9 +858,13 @@ impl Lanes {
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
-        self.now = self.clock[class];
+        // Charge the expedited work, but don't use a lane that jumped the
+        // queue as the time base for newly arriving lanes.
+        if !expedited {
+            self.now = self.clock[class];
+            self.lane_now[class] = lane.clock;
+        }
         self.clock[class] += size * COST[class];
-        self.lane_now[class] = lane.clock;
         lane.clock += size;
         Some(Job {
             lane: id,
@@ -1347,14 +1406,14 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request)?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed)
             .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBytes::Packed(packed));
     }
     Ok(source)
 }
@@ -1458,15 +1517,66 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+// Recycle one initialized read buffer per worker. Only a fully read prefix
+// escapes the read routine. A nested read takes a separate buffer, and an
+// exceptional large read never displaces the normal working set.
+const READ_REUSE_LIMIT: usize = 1 << 20;
+thread_local! {
+    static READ_BUFFER: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+#[derive(Debug)]
+enum SourceBytes {
+    Memory(&'static [u8]),
+    File(Vec<u8>, usize),
+    Packed(Vec<u8>),
+}
+
+impl std::ops::Deref for SourceBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Memory(data) => data,
+            Self::File(data, size) => &data[..*size],
+            Self::Packed(data) => data,
+        }
+    }
+}
+
+impl Drop for SourceBytes {
+    fn drop(&mut self) {
+        if let Self::File(data, _) = self
+            && data.capacity() <= READ_REUSE_LIMIT
+        {
+            let _ = READ_BUFFER.try_with(|slot| {
+                let old = slot.take();
+                slot.set(if old.len() > data.len() { old } else { std::mem::take(data) });
+            });
+        }
+    }
+}
+
+fn buffered_read(size: usize, read: impl FnOnce(&mut [u8]) -> Result<(), HRESULT>) -> Result<SourceBytes, HRESULT> {
+    let mut bytes = if size <= READ_REUSE_LIMIT {
+        READ_BUFFER.with(|slot| slot.take())
+    } else { Vec::new() };
+    if bytes.len() < size {
+        bytes.try_reserve_exact(size - bytes.len()).map_err(|_| E_OUTOFMEMORY)?;
+        bytes.resize(size, 0);
+    }
+    read(&mut bytes[..size])?;
+    Ok(SourceBytes::File(bytes, size))
+}
+
 /// Reads `request.source`'s file for `source_size` bytes at `offset`.
 ///
 /// The range is checked against the file's length first: a request past the
 /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
 /// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
-fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+fn read_file_bytes(request: &Request) -> Result<SourceBytes, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
-        return Ok(Vec::new());
+        return Ok(SourceBytes::Memory(&[]));
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1485,26 +1595,20 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(fail_with_read(request, END_OF_FILE, "source range past EOF", Some(0)));
     }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size)
-        .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating source", Some(0)))?;
-    bytes.resize(size, 0);
-    read_into(request, &mut bytes)?;
-    Ok(bytes)
+    buffered_read(size, |bytes| read_into(request, bytes))
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Memory(bytes));
     }
-    Ok(Cow::Owned(read_file_bytes(request)?))
+    read_file_bytes(request)
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1856,6 +1960,7 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
+            weighted_due: 0,
             clock: [0; 4],
             now: 0,
             lane_now: [0; 4],
@@ -1979,6 +2084,88 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(test_req(source_size, 0), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn stream_priority_is_bounded_and_recedes_after_bursts() {
+        for index in 0..6 {
+            assert_eq!(normal_priority(index, false, 8), index < 2);
+            assert_eq!(normal_priority(index, true, 3), index < 2);
+            assert!(!normal_priority(index, false, 7));
+            assert!(!normal_priority(index, true, 1));
+        }
+    }
+
+    #[test]
+    fn stream_short_batch_finishes_ahead_of_bulk_without_starvation() {
+        let array = status_array_for_test(2);
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 32));
+        lanes.lanes.insert(2, Lane::new(0, 32));
+        for _ in 0..12 {
+            push_read(&mut lanes, 1, 1024);
+        }
+        let short = lanes.lanes.get_mut(&2).unwrap();
+        short.clock = 1 << 20;
+        for index in 0..2 {
+            short.unsubmitted.push(Command::Read(test_req(16, 0), None));
+            short.unsubmitted.push(test_status(array, index));
+        }
+        lanes.submit(2);
+        for (i, expected) in [2, 1, 1, 1, 2].into_iter().enumerate() {
+            let job = lanes.start().unwrap();
+            assert_eq!(job.lane, expected);
+            assert_eq!(status_result(array, 1), E_PENDING);
+            lanes.finish(&job, Ok(()));
+            assert_eq!(status_result(array, 0), S_OK);
+            assert_eq!(status_result(array, 1), if i == 4 { S_OK } else { E_PENDING });
+        }
+        assert_eq!(lanes.staged, 0);
+        release(array);
+    }
+
+    #[test]
+    fn stream_short_batch_respects_priority_and_the_staging_limit() {
+        for (class, staging) in [(-1, 4096), (0, 256)] {
+            let array = status_array_for_test(1);
+            let mut lanes = test_lanes(staging);
+            lanes.lanes.insert(1, Lane::new(0, 8));
+            lanes.lanes.insert(2, Lane::new(class, 8));
+            push_read(&mut lanes, 1, 32);
+            let running = lanes.start().unwrap();
+            push_read(&mut lanes, 1, 32);
+            let short = lanes.lanes.get_mut(&2).unwrap();
+            short.clock = 65536;
+            short.unsubmitted.push(Command::Read(test_req(256, 0), None));
+            short.unsubmitted.push(test_status(array, 0));
+            lanes.submit(2);
+            lanes.clock[0] = lanes.clock[1] + 1;
+            let job = lanes.start().unwrap();
+            assert_eq!(job.lane, 1);
+            lanes.finish(&running, Ok(()));
+            lanes.finish(&job, Ok(()));
+            let last = lanes.start().unwrap();
+            assert_eq!(last.lane, 2);
+            lanes.finish(&last, Ok(()));
+            assert_eq!(status_result(array, 0), S_OK);
+            release(array);
+        }
+    }
+
+    #[test]
+    fn stream_buffer_reuses_capacity_and_never_exposes_a_previous_tail() {
+        let first = buffered_read(4096, |out| { out.fill(0xab); Ok(()) }).unwrap();
+        let address = first.as_ptr();
+        drop(first);
+        let second = buffered_read(4, |out| { out.copy_from_slice(b"road"); Ok(()) }).unwrap();
+        assert_eq!(second.as_ptr(), address);
+        let nested = buffered_read(4, |out| { out.copy_from_slice(b"cars"); Ok(()) }).unwrap();
+        assert_eq!(&*second, b"road");
+        assert_eq!(&*nested, b"cars");
+        drop(nested);
+        drop(second);
+        let failed = buffered_read(32, |out| { out[0] = 3; Err(END_OF_FILE) });
+        assert_eq!(failed.unwrap_err(), END_OF_FILE);
     }
 
     #[test]
@@ -2349,7 +2536,7 @@ mod queue_tests {
             offset: 2,
             ..test_req(u32::MAX, 0)
         };
-        assert_eq!(read_file_bytes(&request), Err(END_OF_FILE));
+        assert_eq!(read_file_bytes(&request).unwrap_err(), END_OF_FILE);
         assert_eq!(read_source(&request).unwrap_err(), END_OF_FILE);
         let overflow = Request {
             offset: u64::MAX,

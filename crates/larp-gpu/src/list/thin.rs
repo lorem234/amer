@@ -59,6 +59,9 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads (384:
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).
 const CHUNK: usize = 384;
+// Only the first dispatch is smaller. Start translating while the producer
+// records the rest, then return to the measured steady-state batch size.
+const FIRST_CHUNK: usize = CHUNK / 3;
 
 fn chunk() -> usize {
     CHUNK
@@ -222,6 +225,7 @@ fn release_refs(refs: Vec<usize>) {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    dispatch_at: usize,
     /// COM objects (`Pipeline`, `Resource`, `Heap`, `Signature`, ...) referenced
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
@@ -292,6 +296,7 @@ impl Front {
         self.leave();
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
+        self.dispatch_at = if early_priority() && deferring() { FIRST_CHUNK } else { CHUNK };
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
@@ -306,7 +311,7 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= chunk() {
+        if self.words.len() >= self.dispatch_at {
             self.hand_over();
         }
     }
@@ -329,7 +334,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= chunk() {
+        if self.words.len() >= self.dispatch_at {
             self.hand_over();
         }
     }
@@ -339,6 +344,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
+        self.dispatch_at = CHUNK;
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
         let schedule = {
@@ -369,8 +375,20 @@ impl Front {
         if self.closed {
             return;
         }
-        self.put(CLOSE, &[]);
         self.closed = true;
+        let Some(recording) = &self.recording else { return };
+        self.words.push(CLOSE);
+        // If the worker is behind, finish an unclaimed chunk in place.
+        // A worker that already owns its chunk leaves an empty slot.
+        // Never move a translated buffer or change the handed count for
+        // a chunk the worker still has to consume.
+        if self.words.len() <= CHUNK && recording.handed.load(Acquire) != recording.translated.load(Acquire) {
+            let mut inner = held(&recording.inner);
+            if inner.append_tail(&mut self.words) {
+                inner.refs.append(&mut self.refs);
+                return;
+            }
+        }
         self.hand_over();
     }
 }
@@ -608,6 +626,18 @@ struct Inner {
 }
 
 impl Inner {
+    fn append_tail(&mut self, tail: &mut Vec<u64>) -> bool {
+        if !self.scheduled || !self.has_pending() {
+            return false;
+        }
+        let Some(last) = self.chunks.last_mut() else { return false };
+        if last.is_empty() || last.capacity() - last.len() < tail.len() {
+            return false;
+        }
+        last.append(tail);
+        true
+    }
+
     fn needs_wake(&self, closed: bool, waiters: &std::sync::atomic::AtomicU32) -> bool {
         self.progress_waiters != 0 || (closed && waiters.load(Acquire) != 0)
     }
@@ -2154,6 +2184,28 @@ mod upload_tests {
 #[cfg(test)]
 mod priority_tests {
     use super::*;
+
+    #[test]
+    fn closing_tail_joins_only_unclaimed_work_without_reallocation() {
+        let mut inner = Inner { scheduled: true, ..Default::default() };
+        let mut first = Vec::with_capacity(8);
+        first.extend([RESET | (1 << 16), 0]);
+        let ptr = first.as_ptr();
+        inner.chunks.push(first);
+        let mut tail = vec![CLOSE];
+        let mut oversized = vec![0; inner.chunks[0].capacity()];
+        assert!(!inner.append_tail(&mut oversized));
+        assert!(inner.append_tail(&mut tail));
+        assert!(tail.is_empty());
+        let owned = inner.next_chunk().unwrap();
+        assert_eq!(owned.as_ptr(), ptr);
+        assert_eq!(commands(&owned).map(|(op, _)| op).collect::<Vec<_>>(), [RESET, CLOSE]);
+        let mut extra = vec![CLOSE];
+        assert!(!inner.append_tail(&mut extra));
+        inner.finish_chunk(owned);
+        assert!(!inner.append_tail(&mut extra));
+        assert_eq!(extra, [CLOSE]);
+    }
 
     #[test]
     fn submission_claims_once_and_preserves_batch_and_background_order() {

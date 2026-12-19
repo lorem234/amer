@@ -509,6 +509,15 @@ impl State {
                     if let Some(free) = b.free.as_mut() {
                         give(free, first, n);
                     }
+                    // Packing can prefer a run needing one new mapping
+                    // over a wider, fully mapped run. If growth failed,
+                    // try only existing backing before rejecting geometry.
+                    if let Some(room) = self.mapped_room(n, len, (slot, first)) {
+                        if crate::play_profile::enabled() {
+                            crate::play_profile::MAPPED_RETRIES.fetch_add(1, Relaxed);
+                        }
+                        return Some(room);
+                    }
                     add(NO_BUFFER, 1);
                     return None;
                 }
@@ -516,6 +525,30 @@ impl State {
             None => None,
         };
         Some((slot, offset, span))
+    }
+
+    fn mapped_room(
+        &mut self, n: u32, len: u64, failed: (u32, u32),
+    ) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
+        for (&slot, buffer) in &mut self.buffers {
+            let Some(free) = buffer.free.as_mut() else { continue };
+            let choices = || retry_positions(free, n, slot, failed);
+            let (run, at, span) = if let Some(sparse) = &buffer.sparse {
+                let Some(i) = sparse.first_held(choices().map(|(_, at, _)| (u64::from(at) * UNIT, len)))
+                    else { continue };
+                let Some((run, at, _)) = choices().nth(i) else { continue };
+                // The registry may change after first_held. Pin the exact
+                // range before removing it from the free map.
+                let Some(span) = sparse.span(u64::from(at) * UNIT, len) else { continue };
+                (run, at, Some(span))
+            } else {
+                let Some((run, at, _)) = choices().next() else { continue };
+                (run, at, None)
+            };
+            take_at(free, run, at, n);
+            return Some((slot, u64::from(at) * UNIT, span));
+        }
+        None
     }
 
     /// Search the free maps before taking the sparse registry lock. Placing
@@ -698,6 +731,12 @@ fn fit_tries(free: &BTreeMap<u32, u32>, n: u32, most: usize) -> impl Iterator<It
             (run, at, past.saturating_sub(first))
         })
     })
+}
+
+fn retry_positions(
+    free: &BTreeMap<u32, u32>, n: u32, slot: u32, failed: (u32, u32),
+) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+    fit_tries(free, n, FIT_LOOK).filter(move |&(_, at, _)| (slot, at) != failed)
 }
 
 /// Units `[at, at + n)` taken from the free run that starts at `run` (and
@@ -1653,6 +1692,18 @@ pub(crate) fn report(frames: f64) {
 mod tests {
     use super::{CHUNK, LARGE, UNIT, fit_tries, give, take_at, take_units};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn geometry_retry_skips_only_the_failed_address_and_preserves_other_space() {
+        let mut free = BTreeMap::from([(2, 8), (15, 2), (24, 4)]);
+        let choices = |slot| super::retry_positions(&free, 4, slot, (1, 2))
+            .map(|(run, at, _)| (run, at)).collect::<Vec<_>>();
+        assert_eq!(choices(1), [(2, 6), (24, 24)]);
+        assert_eq!(choices(2), [(2, 2), (2, 6), (24, 24)]);
+        let (run, at) = choices(1)[0];
+        take_at(&mut free, run, at, 4);
+        assert_eq!(free, BTreeMap::from([(2, 4), (15, 2), (24, 4)]));
+    }
 
     #[test]
     fn chunk_is_1_mib_aligned_to_tiles_and_divides_large_buffer() {
