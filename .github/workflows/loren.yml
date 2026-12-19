@@ -41,7 +41,8 @@ jobs:
       - name: Test controller-only mode, cursor scope and storage queue timing
         env:
           LARP_LOREN_PROFILE: '1'
-        run: cargo test --locked -p larp-hle --lib -- idle_or_disconnected_pads gamepad_cursor_hides_only_over_foreground_client_area pad_blocks_game_input launcher_f10 xbox_actions menu_poll_state_boundary cores_mode_reads_ dstorage::queue_tests:: dstorage::inflate_cache::
+        run: |
+          cargo test --locked -p larp-hle --lib -- idle_or_disconnected_pads gamepad_cursor_hides_only_over_foreground_client_area pad_blocks_game_input launcher_f10 xbox_actions menu_poll_state_boundary cores_mode_reads_ dstorage::queue_tests:: dstorage::inflate_cache::
       - name: Test command list scheduling, pacing, render barriers and caches
         env:
           LARP_LOREN_PROFILE: '1'
