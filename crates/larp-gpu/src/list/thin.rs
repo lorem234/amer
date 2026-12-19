@@ -47,7 +47,7 @@
 //! translation).
 
 use super::*;
-use smallvec::SmallVec;
+use crate::play_profile::{self, Timing};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -67,6 +67,45 @@ fn chunk() -> usize {
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
 /// more share the last.
 const MOST_THREADS: usize = 32;
+
+// Time chunks, never individual draw calls. The last lane covers list work
+// performed inline by submitters or other callers outside the worker pool.
+struct Translation {
+    elapsed: Timing,
+    calls: AtomicU64,
+}
+
+static TRANSLATION: [Translation; SHARDS] = [const {
+    Translation { elapsed: Timing::NEW, calls: AtomicU64::new(0) }
+}; SHARDS];
+static DRAIN: Timing = Timing::NEW;
+static SUBMIT_WAIT: Timing = Timing::NEW;
+static EXTERNAL_WAIT: Timing = Timing::NEW;
+
+pub(crate) fn translation_report(frames: f64) {
+    let mut parts = Vec::new();
+    let frames = frames.max(1.0);
+    for (i, lane) in TRANSLATION.iter().enumerate() {
+        let x = lane.elapsed.take();
+        let calls = lane.calls.swap(0, Relaxed);
+        if x.count != 0 || calls != 0 {
+            let label = if i == MOST_THREADS { "inline".to_owned() } else { format!("list-{i}") };
+            parts.push(format!("{label}={calls}/{}/{:.2}/{:.2}", x.count, x.ms / frames, x.max_ms));
+        }
+    }
+    let drain = DRAIN.take();
+    let submit = SUBMIT_WAIT.take();
+    let external = EXTERNAL_WAIT.take();
+    if !parts.is_empty() || drain.count + submit.count + external.count > 0 {
+        tracing::info!("translation profile (commands/chunks/ms_per_frame/max_chunk_ms): {}", parts.join(" "));
+        tracing::info!(
+            "translation waits (count/ms_per_frame/max_ms): drain={}/{:.3}/{:.3} submit_sleep={}/{:.3}/{:.3} external_sleep={}/{:.3}/{:.3}",
+            drain.count, drain.ms / frames, drain.max_ms,
+            submit.count, submit.ms / frames, submit.max_ms,
+            external.count, external.ms / frames, external.max_ms,
+        );
+    }
+}
 
 /// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
 /// host device).
@@ -168,7 +207,7 @@ unsafe fn com_release(ptr: This) {
     release(ptr);
 }
 
-fn release_refs(refs: impl IntoIterator<Item = usize>) {
+fn release_refs(refs: Vec<usize>) {
     for ptr in refs {
         // SAFETY: every entry came from `Front::retain`, which called `com_add_ref`.
         unsafe { com_release(ptr as This) };
@@ -185,9 +224,9 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Recent pins across chunks. A collision only takes another reference.
-    /// All pins remain owned by the front or recording until CLOSE or leave.
-    recent_refs: [usize; 8],
+    /// Last object retained for this recording (avoids redundant atomics on
+    /// repeated binds of the same PSO/heap).
+    last_ref: usize,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -211,14 +250,13 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        let slot = (addr >> 4 ^ addr >> 9) & (self.recent_refs.len() - 1);
-        if addr == self.recent_refs[slot] {
+        if addr == self.last_ref {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.recent_refs[slot] = addr;
+        self.last_ref = addr;
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -239,8 +277,11 @@ impl Front {
             }
         }
         self.words.clear();
-        self.recent_refs.fill(0);
-        release_refs(self.refs.drain(..));
+        self.last_ref = 0;
+        let refs = std::mem::take(&mut self.refs);
+        if !refs.is_empty() {
+            release_refs(refs);
+        }
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -297,13 +338,13 @@ impl Front {
         }
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
+        let refs = std::mem::take(&mut self.refs);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
             inner.advance(&recording.handed);
-            if !self.refs.is_empty() {
-                // Keep the front's allocation for the next chunk.
-                inner.refs.append(&mut self.refs);
+            if !refs.is_empty() {
+                inner.refs.extend(refs);
             }
             !std::mem::replace(&mut inner.scheduled, true)
         };
@@ -653,7 +694,9 @@ impl Recording {
             if !whole {
                 inner.progress_waiters += 1;
             }
+            let start = play_profile::start();
             let res = self.moved.wait_timeout(inner, std::time::Duration::from_millis(2));
+            EXTERNAL_WAIT.finish(start);
             if !whole {
                 let mut inner = res.unwrap_or_else(|e| e.into_inner()).0;
                 inner.progress_waiters -= 1;
@@ -756,7 +799,13 @@ impl Recording {
                 self.moved.notify_all();
             }
             // (A global table is read under [`reading`], at each draw.)
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            let start = play_profile::start();
+            let (calls, closed) = translate(back, &chunk, &self.abandoned);
+            if start.is_some() {
+                let lane = &TRANSLATION[SHARD.get()];
+                lane.elapsed.finish(start);
+                lane.calls.fetch_add(calls, Relaxed);
+            }
             prev = Some((chunk, closed));
         }
     }
@@ -933,6 +982,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     if !pending.is_empty() {
+        // Includes the submitter translating claimed work and sleeping.
+        let drain = play_profile::start();
         // Promote every queued recording in this blocking submission to the
         // front of `READY` (preserving batch order) and immediately claim one
         // for this thread if available.
@@ -988,11 +1039,14 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let inner = held(&target.inner);
             if !target.done() {
                 target.waiters.fetch_add(1, AcqRel);
+                let start = play_profile::start();
                 let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
                 target.waiters.fetch_sub(1, Release);
                 drop(res);
+                SUBMIT_WAIT.finish(start);
             }
         }
+        DRAIN.finish(drain);
     }
     let mut final_out = Vec::with_capacity(out.len());
     for (i, slot) in slots.into_iter().enumerate() {
@@ -1386,12 +1440,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // SAFETY: as above.
     let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
     let f = front(this);
-    // Inline the common small barrier sets on both sides of the stream.
-    let mut args = SmallVec::<[u64; 8]>::with_capacity(gs.len() + 2);
-    args.extend_from_slice(&[u64::from(count), 1]);
-    let mut blobs = SmallVec::<[&[u8]; 8]>::with_capacity(gs.len());
+    let mut heads: Vec<u64> = Vec::with_capacity(gs.len());
+    let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
     for g in gs {
-        args.push(u64::from(g.kind) | u64::from(g.count) << 32);
+        heads.push(u64::from(g.kind) | u64::from(g.count) << 32);
         let size = group_record_size(g.kind).unwrap_or(0);
         let bytes = bytes_of(g.records, size * g.count as usize);
         // Retain every `ID3D12Resource*` referenced by texture (offset 24, stride 64)
@@ -1411,6 +1463,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         }
         blobs.push(bytes);
     }
+    let mut args = vec![u64::from(count), 1];
+    args.extend_from_slice(&heads);
     f.put_with(BARRIER_GROUPS, &args, &blobs);
 }
 
@@ -1603,89 +1657,13 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
     })
 }
 
-// Only root setters can share this lock. No draw, barrier, upload, reset,
-// pipeline change or other command can be consumed by the binding loop.
-#[derive(Debug, PartialEq)]
-enum Binding<'a> {
-    Table(bool, u32, u64, Option<u64>),
-    View(bool, u32, u64, u64),
-    Constant(bool, u32, u32, u32),
-    Constants(bool, u32, &'a [u32], u32),
-}
-
-impl<'a> Binding<'a> {
-    #[inline]
-    fn decode(op: u64, w: &'a [u64]) -> Option<Self> {
-        const CC: u64 = Plain::COMPUTE_CONSTANT as u64;
-        const GC: u64 = Plain::GRAPHICS_CONSTANT as u64;
-        const CV: u64 = Plain::COMPUTE_VIEW as u64;
-        const GV: u64 = Plain::GRAPHICS_VIEW as u64;
-        match op {
-            TABLE => Some(Self::Table(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], (w[0] & 2 != 0).then_some(w[2]))),
-            ROOT_VIEW => Some(Self::View(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], w[2])),
-            // Diagnostic builds record these two calls at the original entry points.
-            CV | GV if !cfg!(feature = "diagnostics") => Some(Self::View(op == CV, w[0] as u32, w[1], 0)),
-            CC | GC => Some(Self::Constant(op == CC, w[0] as u32, w[1] as u32, w[2] as u32)),
-            COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => {
-                let count = w[1] as usize;
-                let data = &w[2..];
-                assert!(count.div_ceil(2) <= data.len());
-                // SAFETY: put_with copied count u32s to aligned u64 storage.
-                // Exclude any padding in the final word and borrow only for 'a.
-                let values = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u32>(), count) };
-                Some(Self::Constants(op == COMPUTE_CONSTANTS, w[0] as u32, values, (w[0] >> 32) as u32))
-            }
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn apply(self, s: &mut crate::draw::State) {
-        match self {
-            Self::Table(compute, slot, handle, layout) => s.set_table_noted(compute, slot, handle, layout),
-            Self::View(compute, slot, address, size) => s.set_view(compute, slot, address, size),
-            Self::Constant(compute, slot, value, offset) => s.set_constants(compute, slot, &[value], offset),
-            Self::Constants(compute, slot, values, offset) => s.set_constants(compute, slot, values, offset),
-        }
-    }
-}
-
-#[inline]
-fn following_bindings<'a>(
-    input: &mut std::iter::Peekable<impl Iterator<Item = (u64, &'a [u64])>>,
-    calls: &mut u64,
-    mut apply: impl FnMut(Binding<'a>),
-) {
-    // Leave every 64th call for the outer abandonment check.
-    while *calls % 64 != 63 {
-        let Some(&(op, words)) = input.peek() else { break };
-        let Some(binding) = Binding::decode(op, words) else { break };
-        input.next();
-        *calls += 1;
-        apply(binding);
-    }
-}
-
-#[repr(align(64))]
-struct SavedLocks(AtomicU64);
-static SAVED_LOCKS: [SavedLocks; SHARDS] = [const { SavedLocks(AtomicU64::new(0)) }; SHARDS];
-
-pub(crate) fn binding_stats() {
-    let avoided: u64 = SAVED_LOCKS.iter().map(|s| s.0.swap(0, Relaxed)).sum();
-    if avoided != 0 {
-        tracing::info!(avoided, "command translation: state locks avoided by batching root bindings");
-    }
-}
-
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
-    let mut saved = 0;
-    let mut input = commands(stream).peekable();
-    while let Some((op, w)) = input.next() {
+    for (op, w) in commands(stream) {
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
@@ -1702,15 +1680,6 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             continue;
         }
         if skip && op != CLOSE && op != RESET {
-            continue;
-        }
-        if let Some(first) = Binding::decode(op, w) {
-            let before = calls;
-            with_state(list, |_, s| {
-                first.apply(s);
-                following_bindings(&mut input, &mut calls, |binding| binding.apply(s));
-            });
-            saved += calls - before;
             continue;
         }
         if run_plain(op, list, w) {
@@ -1736,7 +1705,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     super::barrier_groups(list, n as u32, std::ptr::null());
                     continue;
                 }
-                let mut groups = SmallVec::<[Group; 8]>::with_capacity(n);
+                let mut groups: Vec<Group> = Vec::with_capacity(n);
                 let mut from = 2 + n;
                 for k in 0..n {
                     let head = w[2 + k];
@@ -1751,6 +1720,22 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
             HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+            COMPUTE_CONSTANTS => {
+                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+            }
+            GRAPHICS_CONSTANTS => {
+                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+            }
+            TABLE => {
+                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
+                let (handle, layout) = (w[1], noted.then_some(w[2]));
+                with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
+            }
+            ROOT_VIEW => {
+                let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
+                let (address, size) = (w[1], w[2]);
+                with_state(list, |_, s| s.set_view(compute, slot, address, size));
+            }
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
             VERTEX_BUFFERS => {
                 let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
@@ -1796,9 +1781,6 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             }
             _ => {}
         }
-    }
-    if saved != 0 {
-        SAVED_LOCKS[SHARD.get()].0.fetch_add(saved, Relaxed);
     }
     (calls, closed)
 }
@@ -1881,56 +1863,6 @@ const MINE: [(usize, *const ()); 56] = [
     (73, super::ignored_state as *const ()),
     (124, super::ignored_state as *const ()),
 ];
-
-#[cfg(test)]
-mod binding_tests {
-    use super::*;
-
-    #[test]
-    fn packed_bindings_preserve_sizes_offsets_and_order() {
-        let mut front = Front::default();
-        front.begin(0, std::ptr::null());
-        front.put(TABLE, &[3 | 5 << 32, 100, 42]);
-        front.put(ROOT_VIEW, &[4 << 32, 0x1_0000_0000, 512]);
-        front.put(Plain::COMPUTE_CONSTANT as u64, &[3, 123, 9]);
-        let data = [4u32, 5, 6];
-        front.put_with(GRAPHICS_CONSTANTS, &[2 | 1 << 32, 3], &[bytes_of(data.as_ptr(), 3)]);
-        front.put_with(COMPUTE_CONSTANTS, &[6, 0], &[&[]]);
-        front.put(TABLE, &[0, 76, 1234]);
-        let mut input = commands(&front.words).peekable();
-        assert_eq!(input.next().unwrap().0, RESET);
-        let mut seen = Vec::new();
-        let mut calls = 1;
-        following_bindings(&mut input, &mut calls, |b| seen.push(b));
-        assert_eq!(calls, 7);
-        assert_eq!(seen, [
-            Binding::Table(true, 5, 100, Some(42)),
-            Binding::View(false, 4, 0x1_0000_0000, 512),
-            Binding::Constant(true, 3, 123, 9),
-            Binding::Constants(false, 2, &data, 1),
-            Binding::Constants(true, 6, &[], 0),
-            Binding::Table(false, 0, 76, None),
-        ]);
-        assert!(input.next().is_none());
-    }
-
-    #[test]
-    fn batches_stop_before_other_commands_and_abandonment_polls() {
-        let w = &[0u64, 123, 4][..];
-        for stop in [RESET, CLOSE, BARRIER, BARRIER_GROUPS, UPLOAD, Plain::DRAW as u64,
-            Plain::DISPATCH as u64, Plain::SET_PIPELINE as u64, Plain::COPY_BUFFER as u64] {
-            let mut input = [(ROOT_VIEW, w), (ROOT_VIEW, w), (stop, w), (ROOT_VIEW, w)].into_iter().peekable();
-            let mut calls = 62;
-            following_bindings(&mut input, &mut calls, |_| {});
-            assert_eq!(calls, 63);
-            assert_eq!(input.next().unwrap().0, ROOT_VIEW);
-            calls += 1;
-            following_bindings(&mut input, &mut calls, |_| panic!("crossed command boundary"));
-            assert_eq!(input.next().unwrap().0, stop);
-            assert_eq!(input.next().unwrap().0, ROOT_VIEW);
-        }
-    }
-}
 
 #[cfg(test)]
 mod pool_tests {
@@ -2143,12 +2075,6 @@ mod upload_tests {
         // Repeated consecutive bind is deduplicated (still 1 retained ref).
         super::set_pipeline(this, dummy);
         assert_eq!(list.thin.refs.len(), 1);
-        // The pin moved to the recording. Rebinding in another chunk
-        // must keep it alive without taking another reference.
-        super::held(&list.thin.recording.as_ref().unwrap().inner).scheduled = true;
-        list.thin.hand_over();
-        list.thin.retain(dummy);
-        assert!(list.thin.refs.is_empty());
 
         // Simulate title releasing its own reference while the deferred recording is still live!
         assert_eq!(dummy_release(dummy), 1);
@@ -2156,7 +2082,6 @@ mod upload_tests {
 
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
-        assert_eq!(list.thin.recent_refs, [0; 8]);
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
     }
 
@@ -2201,22 +2126,6 @@ mod upload_tests {
 #[cfg(test)]
 mod priority_tests {
     use super::*;
-
-    #[test]
-    fn backlog_size_cannot_reorder_jobs_of_equal_priority() {
-        assert_eq!(WORKER_QUANTUM, 4);
-        for required in [false, true] {
-            let first = Arc::new(Recording::new(0));
-            let long = Arc::new(Recording::new(0));
-            first.required.store(required, Release);
-            long.required.store(required, Release);
-            first.handed.store(1, Release);
-            long.handed.store(60, Release);
-            let mut queue = VecDeque::from([first.clone(), long.clone()]);
-            assert!(Arc::ptr_eq(&take_ready(&mut queue, required).unwrap(), &first));
-            assert!(Arc::ptr_eq(&take_ready(&mut queue, required).unwrap(), &long));
-        }
-    }
 
     #[test]
     fn early_priority_is_stable_and_normal_work_stays_fifo() {

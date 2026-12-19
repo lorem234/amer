@@ -64,9 +64,7 @@ impl Controller {
 
     pub(super) fn wait(&mut self, us: u64) {
         // A long stall is not evidence that starting earlier will help.
-        // If even the older fence takes two full 30 Hz frames, stop
-        // running ahead immediately rather than waiting for a meter tick.
-        if us >= 100_000 || (self.overlap && us >= 66_667) {
+        if us >= 100_000 {
             self.recover();
         } else if us >= 500 {
             self.waits += 1;
@@ -84,24 +82,17 @@ impl Controller {
         let waits = std::mem::take(&mut self.waits);
         let wait_ms = std::mem::take(&mut self.wait_us) as f64 / 1000.0 / frames.max(1.0);
         let Some(busy) = busy else { return self.recover() };
-        if !room || !fps.is_finite() || fps < 8.0 || !(25.0..=100.0).contains(&busy) {
+        if !room || fps < 8.0 || !(25.0..96.0).contains(&busy) {
             return self.recover();
         }
         if self.cooldown != 0 {
             self.cooldown -= 1;
             return;
         }
-        // Saturation at depth one already prevents admission. Do not
-        // restart a three-second cooldown every second in a GPU-heavy
-        // scene. Two fresh samples are still required after it clears.
-        if self.overlap && (busy >= 98.0 || (busy >= 96.0 && wait_ms >= 4.0)) {
-            *self = Self::NEW;
-            return;
-        }
         let change = if self.overlap {
             // Prefer the lower latency at the target, or if even the older
             // fence is regularly blocking the simulation.
-            fps >= 29.5 || busy >= 96.0 || (busy >= 90.0 && wait_ms >= 4.0)
+            fps >= 29.5 || (busy >= 90.0 && wait_ms >= 4.0)
         } else {
             fps < 29.0 && busy < 93.0 && wait_ms >= 2.0 && f64::from(waits) >= frames * 0.2
         };
@@ -184,51 +175,6 @@ mod tests {
             c.second(20.0, 20.0, Some(72.0), true);
             assert_eq!(c.depth(), 1);
         }
-    }
-
-    #[test]
-    fn sustained_saturation_does_not_delay_reentry_when_load_changes() {
-        let mut c = Controller::NEW;
-        for _ in 0..6 {
-            for _ in 0..18 {
-                c.wait(12_000);
-            }
-            c.second(24.0, 24.0, Some(99.0), true);
-            assert_eq!(c.depth(), 1);
-        }
-        blocked(&mut c);
-        assert_eq!(c.depth(), 1);
-        blocked(&mut c);
-        assert_eq!(c.depth(), 2);
-        c.second(23.0, 23.0, Some(97.0), true);
-        assert_eq!(c.depth(), 2);
-        c.second(23.0, 23.0, Some(84.0), true);
-        assert_eq!(c.depth(), 2);
-        for _ in 0..2 {
-            c.second(23.0, 23.0, Some(97.0), true);
-        }
-        assert_eq!(c.depth(), 1);
-    }
-
-    #[test]
-    fn older_fence_stalls_override_smoothing() {
-        let mut c = Controller::NEW;
-        blocked(&mut c);
-        blocked(&mut c);
-        c.wait(67_000);
-        assert_eq!(c.depth(), 1);
-        for _ in 0..3 {
-            blocked(&mut c);
-        }
-        assert_eq!(c.depth(), 1);
-        blocked(&mut c);
-        blocked(&mut c);
-        assert_eq!(c.depth(), 2);
-        for _ in 0..10 {
-            c.wait(10_000);
-        }
-        c.second(20.0, 20.0, Some(96.0), true);
-        assert_eq!(c.depth(), 1);
     }
 
     #[test]

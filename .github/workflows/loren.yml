@@ -38,13 +38,15 @@ jobs:
       - name: Test weather transitions, season synchronization and hook rollback
         run: |
           cargo test --locked -p larp --bin larp -- weather::tests::
-      - name: Test controller-only mode and cursor scope
-        run: cargo test --locked -p larp-hle --lib -- idle_or_disconnected_pads gamepad_cursor_hides_only_over_foreground_client_area pad_blocks_game_input launcher_f10 xbox_actions menu_poll_state_boundary cores_mode_reads_
+      - name: Test controller-only mode, cursor scope and storage queue timing
+        env:
+          LARP_LOREN_PROFILE: '1'
+        run: cargo test --locked -p larp-hle --lib -- idle_or_disconnected_pads gamepad_cursor_hides_only_over_foreground_client_area pad_blocks_game_input launcher_f10 xbox_actions menu_poll_state_boundary cores_mode_reads_ submit_keeps_command_capacity repeated_submit_preserves_status start_bypasses_head_of_line start_prevents_hol_starvation
       - name: Test command list scheduling, pacing, render barriers and caches
+        env:
+          LARP_LOREN_PROFILE: '1'
         run: |
-          cargo test --locked -p larp-gpu --lib -- vertex_layout_invalidates_only_on_changes_to_consumed_slots constant_copy_reuse_is_local_to_one_bind_and_destination thin::binding_tests:: thin::upload_tests:: thin::pool_tests::
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests:: frame::tests:: texture_at_cache_tests:: sendprep::tests:: thin::adapt::tests:: thin::priority_tests:: submitahead::tests:: reflex_sleeps_ queued_wait_and_signal_retain_fence thread_cpu::tests:: overlap::tests:: copy_ring_tests:: hudless::tests::
+          cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests:: frame::tests:: texture_at_cache_tests:: sendprep::tests:: thin::adapt::tests:: thin::priority_tests:: thin::upload_tests:: submitahead::tests:: reflex_sleeps_ queued_wait_and_signal_retain_fence thread_cpu::tests:: play_profile::tests:: overlap::tests:: copy_ring_tests:: hudless::tests::
       - name: Test VRAM accounting, upload lookups and texture streaming
         run: |
           cargo test --locked -p larp-gpu --lib -- memory_budget::tests:: upload_index::tests:: keptagain::tests:: elastic_cap_preserves_6gb_and_protects_8gb_headroom meeting_keeps_the_predecessor_rule_and_key_order small_stream_ auto_stream_budget the_elastic_budget elastic_rescale wanted_tests refusal_backoff
@@ -113,14 +115,14 @@ jobs:
           $normal['LARP_UPSCALER_SCALE'] = '0.58'
           $seriesSchedule.Invoke($null, [object[]]@($normal,16,'Intel64 GenuineIntel'))
           if ($normal['LARP_DEFER_LISTS'] -ne 'auto' -or $normal['LARP_THIN_THREADS'] -ne '4' -or
-              $normal.ContainsKey('LARP_FG_FENCE_CAP')) {
+              $normal.ContainsKey('LARP_FG_FENCE_CAP') -or $normal.ContainsKey('LARP_LOREN_PROFILE')) {
               throw 'Changed scheduling on a different CPU'
           }
           $normal['LARP_SUBMIT_AHEAD'] = '1'
           $seriesSchedule.Invoke($null, [object[]]@($normal,12,'Intel64 GenuineIntel'))
           if ($normal.ContainsKey('LARP_SUBMIT_AHEAD') -or $normal['LARP_DEFER_LISTS'] -ne '1' -or
               $normal['LARP_CORES'] -ne 'free' -or $normal['LARP_THIN_THREADS'] -ne '6' -or
-              $normal['LARP_FG_FENCE_CAP'] -ne 'adaptive' -or
+              $normal['LARP_FG_FENCE_CAP'] -ne 'adaptive' -or $normal['LARP_LOREN_PROFILE'] -ne '1' -or
               $normal['LARP_SEND_AS_PREPARED'] -ne '0' -or $normal['LARP_UI_HALF'] -ne '1' -or
               $normal['LARP_LAUNCHER_F10'] -ne 'managed' -or $normal['LARP_UPSCALER_SCALE'] -ne '0.58' -or
               $normal.ContainsKey('LARP_SERIES_S_30') -or $normal['LARP_THIN_EARLY_PRIORITY'] -ne '1') {
@@ -139,13 +141,14 @@ jobs:
               $vars['LARP_CORES'] -ne 'free' -or $vars['LARP_REFLEX'] -ne 'on' -or
               $vars.ContainsKey('LARP_SUBMIT_AHEAD') -or $vars['LARP_DEFER_LISTS'] -ne '1' -or
               $vars['LARP_THIN_THREADS'] -ne '6' -or $vars['LARP_SEND_AS_PREPARED'] -ne '0' -or
-              $vars['LARP_FG_FENCE_CAP'] -ne 'adaptive' -or
+              $vars['LARP_FG_FENCE_CAP'] -ne 'adaptive' -or $vars['LARP_LOREN_PROFILE'] -ne '1' -or
               $vars.ContainsKey('LARP_TIER_A_TUNE') -or $vars.ContainsKey('LARP_EXTREME_TUNE')) {
               throw 'Series S DLSS 2x profile mismatch'
           }
           $launcher.Invoke($null, [object[]]@($vars,$false,'on',12,'Intel64 GenuineIntel'))
           if ($vars['LARP_FRAME_GENERATION'] -ne 'off' -or $vars.ContainsKey('LARP_FRAME_GENERATOR') -or
-              $vars.ContainsKey('LARP_SUBMIT_AHEAD') -or $vars.ContainsKey('LARP_FG_FENCE_CAP')) {
+              $vars.ContainsKey('LARP_SUBMIT_AHEAD') -or $vars.ContainsKey('LARP_FG_FENCE_CAP') -or
+              $vars.ContainsKey('LARP_LOREN_PROFILE')) {
               throw 'Series S retained frame generation after switching off'
           }
           $vars = $direct

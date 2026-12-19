@@ -43,6 +43,7 @@ pub mod heapfeed;
 #[cfg(feature = "diagnostics")]
 mod passes;
 pub mod pager;
+pub mod play_profile;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;

@@ -378,7 +378,9 @@ impl Locked {
         let t = title();
         // SAFETY: the title's lock function on its lock, as its pager calls it.
         let lock: extern "system" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
+        let start = crate::play_profile::start();
         lock(t.lock);
+        crate::play_profile::PAGER_LOCK.finish(start);
         Locked(t)
     }
 }
@@ -1174,7 +1176,17 @@ fn backoff_refusal_with_hook(
 }
 
 fn backoff_refusal(kind: RefusalKind) {
-    let _ = backoff_refusal_with_hook(kind, REFUSAL_BACKOFF, || {});
+    // Short retry bursts and already-freed pages never enter the wait.
+    let mut start = None;
+    let end = backoff_refusal_with_hook(kind, REFUSAL_BACKOFF, || {
+        start = crate::play_profile::start();
+    });
+    if start.is_some() {
+        crate::play_profile::BACKOFF.finish(start);
+        if end == Some(WaitEnd::Timeout) {
+            crate::play_profile::TIMEOUTS.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
@@ -1453,6 +1465,14 @@ fn add(i: usize, n: u64) {
 /// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
+    if crate::play_profile::enabled() {
+        let counter = if i == REFUSED_BUDGET {
+            &crate::play_profile::BUDGET_REFUSED
+        } else {
+            &crate::play_profile::ROOM_REFUSED
+        };
+        counter.fetch_add(1, Relaxed);
+    }
     add(i, 1);
     REFUSED_TOTAL.fetch_add(1, Relaxed);
     if i == REFUSED_BUDGET {

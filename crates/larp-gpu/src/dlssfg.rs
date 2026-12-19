@@ -1944,8 +1944,7 @@ pub(crate) fn sync_second(frames: f64, fps: f64, busy: Option<f64>) {
         state.controller.second(frames, fps, busy, room);
         (state.controller.depth(), std::mem::take(&mut state.advanced))
     };
-    tracing::info!(depth, advanced, room, fps = format_args!("{fps:.1}"), busy_pct = ?busy.map(f64::round),
-        "adaptive FG: next frame limit and ticks that avoided a wait");
+    tracing::info!(depth, advanced, room, "adaptive FG: next frame limit and ticks that avoided a wait");
 }
 
 fn note_frame_fence(fence: &ID3D12Fence, value: u64, reset: bool) {

@@ -201,7 +201,9 @@ fn cancel_give_up(start: usize, end: usize) {
         if b <= start || a >= end {
             break;
         }
+        let start = crate::play_profile::start();
         st = DISCARD_DONE.wait(st).unwrap_or_else(|e| e.into_inner());
+        crate::play_profile::DISCARD.finish(start);
     }
 }
 

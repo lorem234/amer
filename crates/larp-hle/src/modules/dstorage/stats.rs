@@ -6,8 +6,8 @@
 //! the phase a stretch is in when it ends is charged it alone), the waits
 //! (in the queue before a worker takes the request; from the title's
 //! Submit to the status entry it polls), the queue's depth, the staging
-//! refusals and the decoded-result store's counts. A release build keeps
-//! the same calls, which do nothing.
+//! refusals and the decoded-result store's counts. Release builds optionally
+//! time queue, read and status latency for the Loren Play profile.
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -46,25 +46,40 @@ pub(super) use off::*;
 #[cfg(not(feature = "diagnostics"))]
 mod off {
     use super::{Phase, Served};
+    use larp_gpu::play_profile;
 
-    /// When a request or status entry was submitted (nothing kept).
+    /// Shared by the batch. Status latency includes work before the marker.
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
+    pub(crate) struct Stamp(Option<std::time::Instant>);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp
+            Stamp(play_profile::start())
         }
     }
 
-    pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
-        f()
+    pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        if !matches!(phase, Phase::Read) {
+            return f();
+        }
+        let start = play_profile::start();
+        let value = f();
+        play_profile::READ.finish(start);
+        value
     }
-    pub(crate) fn started(_: Stamp) {}
+    pub(crate) fn started(queued: Stamp) {
+        play_profile::QUEUED.finish(queued.0);
+    }
     pub(crate) fn finished(_: &super::super::Request, _: Served) {}
-    pub(crate) fn status_written(_: Stamp) {}
+    pub(crate) fn status_written(submitted: Stamp) {
+        play_profile::STATUS.finish(submitted.0);
+    }
     pub(crate) fn depth(_: usize) {}
-    pub(crate) fn refused() {}
+    pub(crate) fn refused() {
+        if play_profile::enabled() {
+            play_profile::STAGING_BLOCKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(feature = "diagnostics")]

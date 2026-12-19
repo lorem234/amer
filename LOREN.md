@@ -30,10 +30,6 @@ On 12-thread Intel systems, normal **Play** with the above configuration at 1920
 
 This configuration sets `LARP_FG_FENCE_CAP=adaptive`. Initially each game update waits for the latest GPU frame. After two consecutive one-second intervals with repeated waits, FPS below target and enough GPU and memory headroom, the game can start one update earlier. This may increase input latency by up to one frame. The tighter limit returns under pressure, after a history reset or long pause, or when the render rate holds near 30 FPS. Resource fences remain active at both limits.
 
-The workers take queued lists in arrival order within each priority. Lists blocking submission take priority. Background workers check for a handoff every four chunks. Consecutive shader bindings share a state lock, preserving their order. The log reports how many lock acquisitions this avoided per interval. The renderer skips unused vertex slots and reuses identical GPU constant copies within a single draw or dispatch.
-
-Adaptive sync tolerates a single GPU load spike just below 98% when waits are short. It returns to one frame immediately at 98% or if the older frame blocks for two frame periods. A GPU-heavy scene at one frame no longer restarts the cooldown every second. The adaptive log includes the sampled render rate and estimated GPU load.
-
 Press **F10** even in Xbox mode, or hold **View + Menu** on the controller. Use **Upscaling** for the upscaler and render scale, and **Frames** for frame generation and Reflex. Some options apply on the next frame reset or restart. With the launcher minimized or left open, the in-game restart command goes through the launcher. If the launcher closes on launch, exit and reopen it to apply startup changes. Shared F10 edits are merged into the launcher when play ends or the launcher next opens. Both launcher buttons allow edits. Use Play to retain custom values on the next launch. The Series S button reapplies its preset each time. Direct scripts use fixed profiles.
 
 ## Controller input
@@ -50,6 +46,14 @@ Compare the same drive for two minutes after loading. In the launcher's `logs\pl
 Compare `fps`, `times between presents` and `card memory` at similar draw counts. `process CPU` measures work across the process in logical cores. The five-second `thread CPU` samples show simulation, render, submit and individual list workers after two readings. Each percentage measures the entire thread. Roles with the same thread ID share the same measurement. `FG fence cap` reports GPU waits even with Reflex off. A 30 FPS cap cannot guarantee that every scene finishes in 33.3 ms.
 
 In the one-second `adaptive FG` lines, `depth=1` waits for the newest checkpoint and `depth=2` allows the next CPU update while the GPU finishes that frame. `advanced` counts updates in the preceding interval that could skip this wait because the older checkpoint had completed. `room=false` means memory headroom was insufficient or unavailable.
+
+The six-worker DLSS 2× launcher profile enables `LARP_LOREN_PROFILE=1` on the e67ac04 renderer. Normal Play writes these measurements to the local log at roughly five-second intervals.
+
+* **Top thread CPU** ranks the twelve busiest threads in the game process. Match IDs to the role line. Each percentage uses one logical processor as 100%. The background sampler needs two readings and excludes new or recycled thread IDs until the next interval.
+* **Translation profile** shows commands scanned, chunks, elapsed milliseconds per rendered frame and the longest chunk for each worker. `inline` combines work done outside the translation pool. **Translation waits** shows the number, milliseconds per frame and longest duration of submission drains and sleeps. A drain includes inline work and submission sleeps.
+* **Streaming profile** separates allocation refusals and staging blocks from timed events. Each group lists count, total milliseconds, maximum milliseconds and count lasting at least 2 ms. `pager_lock` measures allocator lock acquisition, `backoff` measures waits after repeated refusals, and `discard_wait` measures waits for page release. `queue_full` measures enqueue blocking. `queued`, `read` and `status` measure storage queue latency, source reads and time from submission to status completion. These asynchronous latencies can overlap gameplay and each other.
+
+Compare intervals with similar draw counts. Timing includes preemption, parallel tasks can overlap, and events are counted on completion. Adding the times together would overstate frame cost.
 
 ## Chapter 3 performance profile
 
