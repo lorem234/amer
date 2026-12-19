@@ -223,7 +223,7 @@ struct Heap {
     free: Free,
     /// Its size ([`heap_size`], [`PC_HEAP`], or [`TILE_HEAP`] when it was made).
     size: u64,
-    /// When a system-memory heap last became completely empty, for [`PC_EMPTY_HOLD`].
+    /// When the heap last became completely empty. Taking any piece resets it.
     empty_since: Option<Instant>,
 }
 
@@ -629,6 +629,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         h.free.give_back(at, len);
         if h.empty() {
             if on_card {
+                h.empty_since = Some(Instant::now());
                 let keep_spare = kind != Kind::CardSlabs as usize
                     && !(kind == Kind::CardRtTiles as usize && PRESSURE.load(Ordering::Relaxed));
                 let other_empty = pool
@@ -684,6 +685,10 @@ fn reap_expired_pc_locked(pool: &mut Pool, now: Instant, force_immediate: bool, 
     }
 }
 
+fn idle_card_spare(empty: bool, since: Option<Instant>, now: Instant) -> bool {
+    empty && since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(2))
+}
+
 /// Reclaims extra empty PC (`Upload`, `ReadBack`, `Shared`) heaps whose 60 s
 /// [`PC_EMPTY_HOLD`] grace period has expired (or immediately for `Upload` under
 /// >75% VRAM budget pressure). Called once per second from `host::sweep()`.
@@ -692,6 +697,10 @@ pub(crate) fn trim_idle() {
         .and_then(|h| h.video_memory())
         .is_some_and(|[_, _, shared_budget, shared_used]| shared_budget > 0 && shared_used > shared_budget / 4 * 3);
     PRESSURE.store(pressure, Ordering::Relaxed);
+    // Local memory can be exhausted while shared memory has ample room.
+    // Sample outside the pool lock. Let short gaps reuse their spare.
+    let card_tight = crate::cardmem::over_target();
+    let mut card_spares = Vec::new();
     let retain_upload = crate::perf_flags::upload_heap_retain();
     let now = Instant::now();
     let mut released: Vec<Heap> = Vec::new();
@@ -701,6 +710,23 @@ pub(crate) fn trim_idle() {
             let force = kind == Kind::Upload && (!retain_upload || pressure);
             reap_expired_pc_locked(&mut pools[kind as usize], now, force, &mut released);
         }
+        if card_tight {
+            for kind in [Kind::Card, Kind::CardTiles, Kind::CardRtTiles] {
+                for slot in &mut pools[kind as usize].heaps {
+                    if let Some(heap) = slot.take_if(|h| idle_card_spare(h.empty(), h.empty_since, now)) {
+                        card_spares.push(heap);
+                    }
+                }
+            }
+        }
+    }
+    for h in card_spares {
+        if crate::play_profile::enabled() {
+            crate::play_profile::IDLE_CARD_BYTES.fetch_add(h.size, Ordering::Relaxed);
+        }
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
     }
     for h in released {
         crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, h.size);
@@ -1006,6 +1032,16 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_long_idle_empty_card_spares_can_be_trimmed() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(2);
+        assert!(!idle_card_spare(false, Some(start), now));
+        assert!(!idle_card_spare(true, None, now));
+        assert!(!idle_card_spare(true, Some(now), now));
+        assert!(idle_card_spare(true, Some(start), now));
+    }
 
     const OOM: Option<HRESULT> = Some(HRESULT(crate::object::E_OUTOFMEMORY));
 

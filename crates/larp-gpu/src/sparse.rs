@@ -379,10 +379,10 @@ impl Sparse {
 
     /// The first of `ranges` (bytes at, length) whose every chunk has memory now (taken or
     /// mapped): a span of it maps nothing new. One look under the lock for all of them.
-    pub(crate) fn first_held(&self, ranges: &[(u64, u64)]) -> Option<usize> {
+    pub(crate) fn first_held(&self, mut ranges: impl Iterator<Item = (u64, u64)>) -> Option<usize> {
         let r = registry();
         let entry = r.buffers.get(&self.id)?;
-        ranges.iter().position(|&(at, len)| {
+        ranges.position(|(at, len)| {
             span_chunks(self.width, self.chunk, at, len).is_some_and(|(first, last)| (first..=last).all(|c| entry.chunks.contains_key(&c)))
         })
     }

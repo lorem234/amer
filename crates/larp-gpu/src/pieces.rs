@@ -41,7 +41,7 @@
 //!   unmapped after the reserved buffers' idle time. So the card holds the
 //!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
-//!   are placed first fit, which keeps them low and the chunks few. Where
+//!   prefer partly occupied chunks, then the fewest new chunks. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
 //!   the buffer is committed whole.
 //! - **A piece** is a range of one: on 256 bytes (a constant view's
@@ -135,8 +135,7 @@ const OWN: u64 = LARGE / 2;
 /// buffer holds. 1 MiB (16 D3D12 tiles) balances slack vs tile-move churn
 /// (`256 KiB` caused 6.4x relocation churn and `NYS` idle gaps on 6 GB).
 const CHUNK: u64 = 1 << 20;
-/// Free runs of a large buffer looked at for room in chunks that already
-/// have memory ([`State::held_fit`]) before the first fit is taken.
+/// Bound the search per large buffer, even in a fragmented scene.
 const FIT_LOOK: usize = 128;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own. Sized to 16 MiB (PR #3571,
@@ -519,29 +518,47 @@ impl State {
         Some((slot, offset, span))
     }
 
-    /// Room for `n` units in chunks of a reserved large buffer that have
-    /// memory already: its slot and first unit, taken. Each free run that
-    /// holds them is tried at its start and at its end (beside the next
-    /// piece), the first [`FIT_LOOK`] of a buffer. A piece placed so maps
-    /// nothing new, and the chunks a released piece left partly used fill
-    /// again before an empty one is mapped: the first fit alone took the
-    /// lowest free units, whether their chunk had memory or not.
+    /// Search the free maps before taking the sparse registry lock. Placing
+    /// beside a live piece can avoid pinning an otherwise idle MiB. For
+    /// equal costs prefer already mapped chunks, then the original order.
     fn held_fit(&mut self, n: u32) -> Option<(u32, u32)> {
         let len = u64::from(n) * UNIT;
-        for (&slot, b) in &mut self.buffers {
-            let (Some(free), Some(sparse)) = (b.free.as_mut(), b.sparse.as_ref()) else { continue };
-            let tries = fit_tries(free, n, FIT_LOOK);
-            if tries.is_empty() {
-                continue;
+        let mut best = None;
+        let mut cost = u32::MAX;
+        let mut mapped = false;
+        let mut candidates = [(0u32, 0u32); FIT_LOOK * 2];
+        for (&slot, b) in &self.buffers {
+            let (Some(free), Some(sparse)) = (&b.free, &b.sparse) else { continue };
+            let mut count = 0;
+            for (run, at, extra) in fit_tries(free, n, FIT_LOOK) {
+                if extra < cost {
+                    cost = extra;
+                    count = 0;
+                    mapped = false;
+                    best = Some((slot, run, at));
+                }
+                if cost == 0 {
+                    break;
+                }
+                if extra == cost && !mapped {
+                    candidates[count] = (run, at);
+                    count += 1;
+                }
             }
-            let ranges: Vec<(u64, u64)> = tries.iter().map(|&(_, at)| (u64::from(at) * UNIT, len)).collect();
-            if let Some(i) = sparse.first_held(&ranges) {
-                let (run, at) = tries[i];
-                take_at(free, run, at, n);
-                return Some((slot, at));
+            if cost == 0 {
+                break;
+            }
+            if count > 0 && let Some(i) = sparse.first_held(
+                candidates[..count].iter().map(|&(_, at)| (u64::from(at) * UNIT, len)),
+            ) {
+                let (run, at) = candidates[i];
+                mapped = true;
+                best = Some((slot, run, at));
             }
         }
-        None
+        let (slot, run, at) = best?;
+        take_at(self.buffers.get_mut(&slot)?.free.as_mut()?, run, at, n);
+        Some((slot, at))
     }
 
     /// The piece at `address` is released: its space rests until the
@@ -667,18 +684,20 @@ fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
     Some(first)
 }
 
-/// Where `n` units may go, from the first `most` free runs that hold them:
-/// (the run's first unit, the first unit taken), at the run's start and,
-/// where it is longer, at its end.
-fn fit_tries(free: &BTreeMap<u32, u32>, n: u32, most: usize) -> Vec<(u32, u32)> {
-    let mut tries = Vec::new();
-    for (&run, &len) in free.iter().filter(|&(_, &len)| len >= n).take(most) {
-        tries.push((run, run));
-        if len > n {
-            tries.push((run, run + len - n));
-        }
-    }
-    tries
+/// A coalesced free run has live neighbours at each unaligned edge.
+/// Only chunks entirely inside the run can be empty. Count those touched
+/// by a candidate. This is a placement hint only: span() still checks and
+/// pins the complete byte range before use.
+fn fit_tries(free: &BTreeMap<u32, u32>, n: u32, most: usize) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+    const C: u32 = (CHUNK / UNIT) as u32;
+    free.iter().filter(move |&(_, &len)| len >= n).take(most).flat_map(move |(&run, &len)| {
+        let end = run + len;
+        [Some(run), (len > n).then_some(end - n)].into_iter().flatten().map(move |at| {
+            let first = (at / C).max(run.div_ceil(C));
+            let past = (end / C).min((at + n).div_ceil(C));
+            (run, at, past.saturating_sub(first))
+        })
+    })
 }
 
 /// Units `[at, at + n)` taken from the free run that starts at `run` (and
@@ -1647,11 +1666,34 @@ mod tests {
     }
 
     #[test]
+    fn packing_avoids_pinning_an_idle_mib_and_counts_only_wholly_free_chunks() {
+        const C: u32 = (CHUNK / UNIT) as u32;
+        let free = BTreeMap::from([(0, 2 * C), (3 * C + 1, C / 2)]);
+        let costs = fit_tries(&free, C / 4, 8).map(|(_, _, cost)| cost).collect::<Vec<_>>();
+        assert_eq!(costs, [1, 1, 0, 0]);
+        for run in [0, 1, C - 1, C, C + 1] {
+            for len in [1, C - 1, C, C + 1, 3 * C + 2] {
+                let map = BTreeMap::from([(run, len)]);
+                for n in 1..=len {
+                    for (_, at, cost) in fit_tries(&map, n, 1) {
+                        let touched = (0..6).filter(|&i| {
+                            let start = i * C;
+                            start >= run && start + C <= run + len && start < at + n && start + C > at
+                        }).count();
+                        assert_eq!(cost as usize, touched);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_piece_tries_each_free_run_at_its_start_and_its_end_and_takes_only_its_units() {
         // Runs: 0..4, 10..30, 40..42 (too short for 3).
         let mut free = BTreeMap::from([(0, 4), (10, 20), (40, 2)]);
-        assert_eq!(fit_tries(&free, 3, 8), vec![(0, 0), (0, 1), (10, 10), (10, 27)]);
-        assert_eq!(fit_tries(&free, 3, 1), vec![(0, 0), (0, 1)]);
+        let tries = |most| fit_tries(&free, 3, most).map(|(run, at, _)| (run, at)).collect::<Vec<_>>();
+        assert_eq!(tries(8), vec![(0, 0), (0, 1), (10, 10), (10, 27)]);
+        assert_eq!(tries(1), vec![(0, 0), (0, 1)]);
         // Taken at a run's end: the start stays free; in its middle: both sides.
         take_at(&mut free, 10, 27, 3);
         assert_eq!(free, BTreeMap::from([(0, 4), (10, 17), (40, 2)]));

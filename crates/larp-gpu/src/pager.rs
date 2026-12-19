@@ -1145,13 +1145,13 @@ impl Drop for WaiterGuard<'_> {
 /// Wakes immediately when [`free_map`] advances the matching signal.
 fn backoff_refusal_with_hook(
     kind: RefusalKind,
+    epoch: u64,
     backoff: Duration,
     on_enter_wait: impl FnOnce(),
 ) -> Option<WaitEnd> {
-    if backoff.is_zero() {
+    if backoff.is_zero() || kind.epoch() != epoch {
         return None;
     }
-    let epoch = kind.epoch();
     let idx = kind.spin_index();
     let should_wait = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
@@ -1175,10 +1175,10 @@ fn backoff_refusal_with_hook(
     Some(kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait))
 }
 
-fn backoff_refusal(kind: RefusalKind) {
+fn backoff_refusal(kind: RefusalKind, epoch: u64) {
     // Short retry bursts and already-freed pages never enter the wait.
     let mut start = None;
-    let end = backoff_refusal_with_hook(kind, REFUSAL_BACKOFF, || {
+    let end = backoff_refusal_with_hook(kind, epoch, REFUSAL_BACKOFF, || {
         start = crate::play_profile::start();
     });
     if start.is_some() {
@@ -1187,6 +1187,16 @@ fn backoff_refusal(kind: RefusalKind) {
             crate::play_profile::TIMEOUTS.fetch_add(1, Relaxed);
         }
     }
+}
+
+/// When the rounded estimate exceeds the available budget, try reusable
+/// slots before committing large blocks. Keep the original indices for
+/// CPU/GPU class, rollback, and the title's base address.
+fn slot_first_order(count: usize, size: impl Fn(usize) -> u64) -> smallvec::SmallVec<[usize; 16]> {
+    let mut order = smallvec::SmallVec::with_capacity(count);
+    order.extend((0..count).filter(|&i| size(i) < BIG));
+    order.extend((0..count).filter(|&i| size(i) >= BIG));
+    order
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
@@ -1208,25 +1218,31 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
     // KiB pages they would fill together.
     let (mut slots, mut blocks) = (0u32, 0u64);
+    let mut whole_pages = 0u64;
     for i in 0..count {
         let s = size(i);
         if s < BIG {
             // A 61,441-byte chunk takes 16 slots, not a deferred block.
-            slots += slots_for(s) * SLOT as u32;
+            let n = slots_for(s);
+            slots += n * SLOT as u32;
+            if n == 16 {
+                whole_pages += PAGE as u64;
+            }
         } else {
             blocks = blocks.saturating_add(round64k(s));
         }
     }
     let total = blocks.saturating_add(round64k(u64::from(slots)));
-    // For a single sub-page resource the estimate rounds up to a full
-    // page even when a live page has free slots. Let slots() try reuse;
-    // its page_fits check still forbids a new page at the ceiling.
-    let can_reuse = count == 1 && blocks == 0 && slots < PAGE as u32;
-    if !can_reuse && total > t.budget().saturating_sub(t.used()) {
+    // Only blocks and 16-slot chunks necessarily cost new pages. Multiple
+    // sub-page chunks can all fit in paid pages. slots() charges each new
+    // page against the remaining budget with all blocks reserved.
+    let available = t.budget().saturating_sub(t.used());
+    if blocks.saturating_add(whole_pages) > available {
         t.starve();
         refuse(REFUSED_BUDGET, total);
+        let epoch = RefusalKind::Budget.epoch();
         drop(t);
-        backoff_refusal(RefusalKind::Budget);
+        backoff_refusal(RefusalKind::Budget, epoch);
         return false;
     }
     let mut g = state();
@@ -1234,8 +1250,11 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
     };
+    let order = (total > available && blocks != 0).then(|| slot_first_order(count, size));
+    let index = |step: usize| order.as_ref().map_or(step, |order| order[step]);
     let mut done = 0;
-    for i in 0..count {
+    for step in 0..count {
+        let i = index(step);
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
@@ -1249,28 +1268,30 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         done += 1;
     }
     if done < count {
-        let refusal_kind = RefusalKind::for_failed_chunk(size(done), done >= virtuals);
+        let failed = index(done);
+        let refusal_kind = RefusalKind::for_failed_chunk(size(failed), failed >= virtuals);
         // What was handed out goes back, the last first; the title's count
         // keeps only what its small pages did.
-        let used_before = t.used();
-        let mut freed_slots = FreedSlots::default();
-        for i in (0..done).rev() {
+        for step in (0..done).rev() {
+            let i = index(step);
             let s = size(i);
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                freed_slots.merge(st.unslot(&t, at, slots_for(s), "a refused map's hand-out back"));
+                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
-        let freed_budget = t.used() < used_before;
         add(REFUSED_MAPS, 1);
+        // Rollback restores the exact state other threads saw before we
+        // took the lock. It creates no capacity to wake them for. Snapshot
+        // here so a real free between unlock and parking cannot be missed.
+        let epoch = refusal_kind.epoch();
         drop(g);
         drop(t);
-        notify_freed(freed_budget, freed_slots);
-        backoff_refusal(refusal_kind);
+        backoff_refusal(refusal_kind, epoch);
         return false;
     }
     for i in 0..count {
@@ -1282,6 +1303,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
         }
+    }
+    if count > 1 && total > available && crate::play_profile::enabled() {
+        crate::play_profile::MAPS_RESCUED.fetch_add(1, Relaxed);
     }
     t.peak();
     // SAFETY: as above; the title's map takes its first chunk's address as
@@ -2069,6 +2093,24 @@ mod tests {
     }
 
     #[test]
+    fn small_stream_mixed_map_reuses_two_paid_pages_before_blocks() {
+        let mut st = State::new(0x10000, 4);
+        st.set_small(1, Small { gpu: false, used: 0x00ff });
+        st.set_small(2, Small { gpu: true, used: 0xff00 });
+        let sizes = [BIG, 8 * SLOT as u64, BIG, 8 * SLOT as u64];
+        let order = slot_first_order(sizes.len(), |i| sizes[i]);
+        assert_eq!(order.as_slice(), &[1, 3, 0, 2]);
+        let mut at = [0; 4];
+        for &i in &order[..2] {
+            at[i] = st.reuse_slots(slots_for(sizes[i]), i >= 2).unwrap();
+        }
+        assert_eq!(at, [0, st.address(1) + 8 * SLOT, 0, st.address(2)]);
+        assert_eq!(st.counted, 0);
+        assert_eq!(st.reuse_slots(1, false), None);
+        assert_eq!(st.reuse_slots(1, true), None);
+    }
+
+    #[test]
     fn small_stream_reuses_paid_slots_without_mixing_classes_or_charging_pages() {
         let mut st = State::new(0x10000, 4);
         st.set_small(1, Small { gpu: false, used: 0x00ff });
@@ -2152,17 +2194,30 @@ mod tests {
     }
 
     #[test]
+    fn refusal_backoff_skips_a_free_between_unlock_and_wait() {
+        let kind = RefusalKind::GpuSlots(15);
+        let epoch = kind.epoch();
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            assert_eq!(backoff_refusal_with_hook(kind, epoch, REFUSAL_BACKOFF, || panic!()), None);
+        }
+        notify_freed(false, FreedSlots::single(true, 15));
+        assert_eq!(backoff_refusal_with_hook(kind, epoch, REFUSAL_BACKOFF, || panic!()), None);
+        reset_refusal_spin();
+    }
+
+    #[test]
     fn refusal_backoff_skips_short_bursts_and_times_out() {
         reset_refusal_spin();
+        let kind = RefusalKind::Budget;
         let mut entered = 0u32;
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
-            let end = backoff_refusal_with_hook(RefusalKind::Budget, Duration::from_millis(20), || {
+            let end = backoff_refusal_with_hook(kind, kind.epoch(), Duration::from_millis(20), || {
                 entered += 1;
             });
             assert_eq!(end, None);
         }
         assert_eq!(entered, 0, "short burst under threshold must never park");
-        let end = backoff_refusal_with_hook(RefusalKind::Budget, Duration::from_millis(5), || {
+        let end = backoff_refusal_with_hook(kind, kind.epoch(), Duration::from_millis(5), || {
             entered += 1;
         });
         assert_eq!(entered, 1);
@@ -2177,13 +2232,14 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let handle = std::thread::spawn(move || {
             reset_refusal_spin();
+            let kind = RefusalKind::CpuSlots(2);
             for _ in 0..REFUSAL_SPIN_THRESHOLD {
                 assert_eq!(
-                    backoff_refusal_with_hook(RefusalKind::CpuSlots(2), Duration::from_secs(10), || {}),
+                    backoff_refusal_with_hook(kind, kind.epoch(), Duration::from_secs(10), || {}),
                     None
                 );
             }
-            let end = backoff_refusal_with_hook(RefusalKind::CpuSlots(2), Duration::from_secs(10), || {
+            let end = backoff_refusal_with_hook(kind, kind.epoch(), Duration::from_secs(10), || {
                 let _ = entered_tx.send(());
             });
             let _ = done_tx.send(end);

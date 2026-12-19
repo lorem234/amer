@@ -49,7 +49,7 @@ jobs:
           cargo test --locked -p larp-gpu --lib -- barriers::tests:: pipeline::manifest::tests:: frame::tests:: texture_at_cache_tests:: sendprep::tests:: thin::adapt::tests:: thin::priority_tests:: thin::upload_tests:: submitahead::tests:: reflex_sleeps_ queued_wait_and_signal_retain_fence thread_cpu::tests:: play_profile::tests:: overlap::tests:: copy_ring_tests:: hudless::tests::
       - name: Test VRAM accounting, upload lookups and texture streaming
         run: |
-          cargo test --locked -p larp-gpu --lib -- memory_budget::tests:: upload_index::tests:: keptagain::tests:: elastic_cap_preserves_6gb_and_protects_8gb_headroom meeting_keeps_the_predecessor_rule_and_key_order small_stream_ auto_stream_budget the_elastic_budget elastic_rescale wanted_tests refusal_backoff
+          cargo test --locked -p larp-gpu --lib -- memory_budget::tests:: upload_index::tests:: keptagain::tests:: elastic_cap_preserves_6gb_and_protects_8gb_headroom meeting_keeps_the_predecessor_rule_and_key_order small_stream_ auto_stream_budget the_elastic_budget elastic_rescale wanted_tests refusal_backoff heaps::tests:: pieces::tests:: sparse::span_tests:: prewarm_charges_only_new_work a_kept_pipeline_is_never_passed_over_by_the_manifest
 
   windows:
     runs-on: windows-2025

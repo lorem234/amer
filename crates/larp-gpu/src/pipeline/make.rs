@@ -286,7 +286,11 @@ impl Pending {
             return false;
         }
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if self.asked.load(Ordering::Relaxed) != u64::MAX {
+        // The title can mark a catalog job while a worker is checking its
+        // disk blob. Recheck under the same lock as mark_prewarm.
+        if self.asked.load(Ordering::Relaxed) != u64::MAX
+            || kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
+        {
             return false;
         }
         self.warmed.store(true, Ordering::Relaxed);
@@ -543,7 +547,7 @@ fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
 /// commit headroom is below the drawn-pipeline floor
 /// ([`refresh_drawn_commit_guard`]). The one guard of the quad mask variants
 /// ([`keeps_quad_variant`]) and of the world's load (`LARP_KEEP_WORLD_LOAD`,
-/// [`world_load_may_mark`]).
+/// [`mark_prewarm`]).
 fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
 }
@@ -1344,18 +1348,18 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // are made and let go with nothing asking, and the world's first frames
     // make them again at their draws (139 in the first second of one run, a
     // 1.6 s frame).
-    if keep_world_load()
-        && !p.computes()
-        && (in_world_load(
+    if keep_world_load() && !p.computes() && p.made.get().is_none() && !p.world.load(Ordering::Relaxed) {
+        if in_world_load(
             PHASES_HOOKED.load(Ordering::Relaxed),
             HOLD.load(Ordering::Relaxed),
             PHASES_DONE.load(Ordering::Relaxed),
             HOLD_ENDED_MS.load(Ordering::Relaxed),
             crate::host::now_ms(),
-        ) && world_load_admits(&p)
-            || PHASES_DONE.load(Ordering::Relaxed) && in_play_prewarm_admits(&p))
-    {
-        p.world.store(true, Ordering::Relaxed);
+        ) {
+            mark_prewarm(&p, &WORLD_LOAD_MARKED, WORLD_LOAD_MAX);
+        } else if PHASES_DONE.load(Ordering::Relaxed) {
+            mark_prewarm(&p, &IN_PLAY_PREWARM_MARKED, IN_PLAY_PREWARM_MAX);
+        }
     }
     queue(&p);
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
@@ -1391,29 +1395,30 @@ static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
 /// while bounding what an 8-12 GB card or a 16-32 GB PC holds extra.
 const WORLD_LOAD_MAX: u64 = 256;
 
-/// Creations the world's load has marked ([`world_load_admits`]).
+/// Creations the world's load has marked.
 static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether one more creation in the world's load may be marked to keep: not
-/// past [`WORLD_LOAD_MAX`], and not once Windows commit headroom is low (the
-/// same 4 GiB floor that pauses drawn-pipeline retention).
-fn world_load_admits(p: &Pending) -> bool {
-    if p.world.load(Ordering::Relaxed) {
-        return true;
+/// Spend the bounded retention allowance on distinct, still-unmade
+/// pipelines. A creation of an already-resident catalog entry costs nothing.
+fn mark_prewarm(p: &Pending, counter: &AtomicU64, limit: u64) {
+    let marked = counter.load(Ordering::Relaxed);
+    if marked >= limit || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+        return;
     }
-    let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
     if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
         refresh_drawn_commit_guard();
     }
-    if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
-        return false;
+    // Serialize duplicate creations with release_if_unasked. Do not probe
+    // Windows commit or queue work while holding this mutex.
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let marked = counter.load(Ordering::Relaxed);
+    if p.made.get().is_none() && p.asked.load(Ordering::Relaxed) == u64::MAX
+        && !p.world.load(Ordering::Relaxed)
+        && kept_under_commit_guard(marked < limit, DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
+    {
+        p.world.store(true, Ordering::Relaxed);
+        counter.store(marked + 1, Ordering::Relaxed);
     }
-    WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
-}
-
-/// [`world_load_admits`] for `marked` creations so far and the commit guard.
-fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
-    kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
 }
 
 /// Bounded in-play prewarm budget for graphics pipelines streamed in as the
@@ -1422,20 +1427,6 @@ fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
 /// recording thread 100-240 ms inside `ready()`.
 const IN_PLAY_PREWARM_MAX: u64 = 512;
 static IN_PLAY_PREWARM_MARKED: AtomicU64 = AtomicU64::new(0);
-
-fn in_play_prewarm_admits(p: &Pending) -> bool {
-    if p.world.load(Ordering::Relaxed) {
-        return true;
-    }
-    let marked = IN_PLAY_PREWARM_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-        refresh_drawn_commit_guard();
-    }
-    if !kept_under_commit_guard(marked < IN_PLAY_PREWARM_MAX, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
-        return false;
-    }
-    IN_PLAY_PREWARM_MARKED.fetch_add(1, Ordering::Relaxed) < IN_PLAY_PREWARM_MAX
-}
 
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
 /// load: opt-in, only when it is `1`.
@@ -2721,11 +2712,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
-        assert!(world_load_may_mark(0, false));
-        assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
-        assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
-        assert!(!world_load_may_mark(0, true));
+    fn prewarm_charges_only_new_work_and_protects_a_racing_catalog_job() {
+        let count = AtomicU64::new(WORLD_LOAD_MAX - 1);
+        let made = pending("pixel", "already ready");
+        assert!(made.made.set(None).is_ok());
+        mark_prewarm(&made, &count, WORLD_LOAD_MAX);
+        let asked = pending("pixel", "already requested");
+        asked.asked.store(10, Ordering::Relaxed);
+        mark_prewarm(&asked, &count, WORLD_LOAD_MAX);
+        assert_eq!(count.load(Ordering::Relaxed), WORLD_LOAD_MAX - 1);
+        let fresh = pending("pixel", "still loading");
+        mark_prewarm(&fresh, &count, WORLD_LOAD_MAX);
+        mark_prewarm(&fresh, &count, WORLD_LOAD_MAX);
+        assert!(!fresh.release_if_unasked(false));
+        assert_eq!(count.load(Ordering::Relaxed), WORLD_LOAD_MAX);
+        let extra = pending("pixel", "over budget");
+        mark_prewarm(&extra, &count, WORLD_LOAD_MAX);
+        assert!(!extra.world.load(Ordering::Relaxed));
+        assert!(!kept_under_commit_guard(true, true));
     }
 
     #[test]

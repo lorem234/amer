@@ -77,6 +77,8 @@ pub(crate) static PAGER_LOCK: Timing = Timing::NEW;
 pub static STAGING_BLOCKED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BUDGET_REFUSED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ROOM_REFUSED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MAPS_RESCUED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static IDLE_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn report() {
@@ -92,6 +94,7 @@ pub(crate) fn report() {
     }
     tracing::info!(
         budget_refused = BUDGET_REFUSED.swap(0, Relaxed), arena_refused = ROOM_REFUSED.swap(0, Relaxed),
+        multi_maps_rescued = MAPS_RESCUED.swap(0, Relaxed), idle_card_bytes_released = IDLE_CARD_BYTES.swap(0, Relaxed),
         backoff_timeouts = TIMEOUTS.swap(0, Relaxed), staging_blocked = STAGING_BLOCKED.swap(0, Relaxed),
         "streaming profile (count/total_ms/max_ms/at_least_2ms): {}", parts.join(" ")
     );
