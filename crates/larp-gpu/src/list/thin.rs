@@ -80,6 +80,7 @@ static TRANSLATION: [Translation; SHARDS] = [const {
 }; SHARDS];
 static DRAIN: Timing = Timing::NEW;
 static SUBMIT_WAIT: Timing = Timing::NEW;
+static SUBMIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 static EXTERNAL_WAIT: Timing = Timing::NEW;
 
 pub(crate) fn translation_report(frames: f64) {
@@ -99,10 +100,11 @@ pub(crate) fn translation_report(frames: f64) {
     if !parts.is_empty() || drain.count + submit.count + external.count > 0 {
         tracing::info!("translation profile (commands/chunks/ms_per_frame/max_chunk_ms): {}", parts.join(" "));
         tracing::info!(
-            "translation waits (count/ms_per_frame/max_ms): drain={}/{:.3}/{:.3} submit_sleep={}/{:.3}/{:.3} external_sleep={}/{:.3}/{:.3}",
+            "translation waits (count/ms_per_frame/max_ms): drain={}/{:.3}/{:.3} submit_sleep={}/{:.3}/{:.3} external_sleep={}/{:.3}/{:.3} submit_timeouts={}",
             drain.count, drain.ms / frames, drain.max_ms,
             submit.count, submit.ms / frames, submit.max_ms,
             external.count, external.ms / frames, external.max_ms,
+            SUBMIT_TIMEOUTS.swap(0, Relaxed),
         );
     }
 }
@@ -224,9 +226,9 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    /// Direct-mapped hints only. Every hit is pinned through CLOSE by
+    /// refs here or in the recording. Collisions just add a reference.
+    pinned: [usize; 16],
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -250,13 +252,14 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        let slot = ((addr >> 4) ^ (addr >> 12)) & 15;
+        if addr == self.pinned[slot] {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+        self.pinned[slot] = addr;
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -277,7 +280,7 @@ impl Front {
             }
         }
         self.words.clear();
-        self.last_ref = 0;
+        self.pinned.fill(0);
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -338,14 +341,12 @@ impl Front {
         }
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
-        let refs = std::mem::take(&mut self.refs);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
             inner.advance(&recording.handed);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
-            }
+            // Transfer ownership but reuse the producer's allocation.
+            inner.refs.append(&mut self.refs);
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if !schedule {
@@ -518,6 +519,28 @@ impl Drop for Submission {
 fn take_required(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
     let index = ready.iter().position(|r| r.required.load(Acquire))?;
     ready.remove(index)
+}
+
+// Move queued members to the front in batch order and return the first to
+// the submitter. No scratch allocation or Arc clones while holding READY.
+fn claim_batch(
+    ready: &mut VecDeque<Arc<Recording>>,
+    pending: &[Arc<Recording>],
+) -> Option<Arc<Recording>> {
+    let mut promoted = 0;
+    for rec in pending {
+        if promoted == ready.len() {
+            break;
+        }
+        if let Some(pos) = ready.iter().skip(promoted).position(|r| Arc::ptr_eq(r, rec)) {
+            if pos != 0 {
+                let item = ready.remove(promoted + pos).unwrap();
+                ready.insert(promoted, item);
+            }
+            promoted += 1;
+        }
+    }
+    if promoted == 0 { None } else { ready.pop_front() }
 }
 
 fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool) -> Option<Arc<Recording>> {
@@ -705,6 +728,28 @@ impl Recording {
         }
     }
 
+    // Only after the batch is closed and no queued member can be claimed.
+    // CLOSE publishes done under this mutex and wakes registered waiters.
+    // Keep a bounded recovery scan for stalled workers, without polling
+    // READY every millisecond during normal translation.
+    fn wait_for_close(&self) {
+        let inner = held(&self.inner);
+        if self.done() {
+            return;
+        }
+        self.waiters.fetch_add(1, AcqRel);
+        let start = play_profile::start();
+        let (guard, timeout) = self.moved
+            .wait_timeout_while(inner, std::time::Duration::from_millis(8), |_| !self.done())
+            .unwrap_or_else(|e| e.into_inner());
+        self.waiters.fetch_sub(1, Release);
+        drop(guard);
+        if timeout.timed_out() && start.is_some() {
+            SUBMIT_TIMEOUTS.fetch_add(1, Relaxed);
+        }
+        SUBMIT_WAIT.finish(start);
+    }
+
     fn run_guarded(self: &Arc<Self>) {
         while let Some(next) = self.run_slice(false) {
             let _ = next.run_slice(false);
@@ -887,7 +932,9 @@ fn start() {
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                while let Some(next) = recording.run_slice(true) {
+                loop {
+                    crate::host::thread_cpu::sample_worker(i);
+                    let Some(next) = recording.run_slice(true) else { break };
                     recording = next;
                 }
             }
@@ -958,13 +1005,15 @@ pub(crate) fn submitted_as(this: This) -> This {
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let _submitting = early_priority().then(Submission::begin);
-    let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
+    enum Slot {
+        Direct(This),
+        Deferred(Arc<Recording>),
+    }
+    let mut slots = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
     for &l in lists {
         if !is_front(l) {
-            out.push(l);
-            slots.push(None);
+            slots.push(Slot::Direct(l));
             continue;
         }
         let front = front(l);
@@ -977,8 +1026,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if !recording.done() {
                 pending.push(recording.clone());
             }
-            out.push(std::ptr::null());
-            slots.push(Some(recording));
+            slots.push(Slot::Deferred(recording));
         }
     }
     if !pending.is_empty() {
@@ -987,27 +1035,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         // Promote every queued recording in this blocking submission to the
         // front of `READY` (preserving batch order) and immediately claim one
         // for this thread if available.
-        let mut first_claimed: Option<Arc<Recording>> = None;
-        {
-            let mut ready = held(&READY);
-            if !ready.is_empty() {
-                let mut promoted: Vec<Arc<Recording>> = Vec::new();
-                for rec in &pending {
-                    if !rec.done()
-                        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
-                        && let Some(r) = ready.remove(pos)
-                    {
-                        promoted.push(r);
-                    }
-                }
-                if let Some((first, rest)) = promoted.split_first() {
-                    first_claimed = Some(first.clone());
-                    for r in rest.iter().rev() {
-                        ready.push_front(r.clone());
-                    }
-                }
-            }
-        }
+        let first_claimed = claim_batch(&mut held(&READY), &pending);
         if let Some(rec) = first_claimed {
             rec.run_guarded();
         }
@@ -1033,26 +1061,15 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 rec.run_guarded();
                 continue;
             }
-            // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait briefly on the first one.
-            let target = &pending[0];
-            let inner = held(&target.inner);
-            if !target.done() {
-                target.waiters.fetch_add(1, AcqRel);
-                let start = play_profile::start();
-                let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
-                target.waiters.fetch_sub(1, Release);
-                drop(res);
-                SUBMIT_WAIT.finish(start);
-            }
+            pending[0].wait_for_close();
         }
         DRAIN.finish(drain);
     }
-    let mut final_out = Vec::with_capacity(out.len());
-    for (i, slot) in slots.into_iter().enumerate() {
+    let mut final_out = Vec::with_capacity(slots.len());
+    for slot in slots {
         match slot {
-            None => final_out.push(out[i]),
-            Some(recording) => {
+            Slot::Direct(list) => final_out.push(list),
+            Slot::Deferred(recording) => {
                 let back = recording.back();
                 if !back.is_null() {
                     final_out.push(back);
@@ -2075,6 +2092,17 @@ mod upload_tests {
         // Repeated consecutive bind is deduplicated (still 1 retained ref).
         super::set_pipeline(this, dummy);
         assert_eq!(list.thin.refs.len(), 1);
+        // The working set survives transfer to the recording but never
+        // carries a pointer into the next recording.
+        let recording = list.thin.recording.clone().unwrap();
+        super::held(&recording.inner).scheduled = true; // keep this test off READY
+        list.thin.hand_over();
+        list.thin.retain(dummy);
+        assert!(list.thin.refs.is_empty());
+        assert_eq!(super::held(&recording.inner).refs.len(), 1);
+        drop(recording);
+        list.thin.begin(0, dummy);
+        assert_eq!(list.thin.refs.len(), 1);
 
         // Simulate title releasing its own reference while the deferred recording is still live!
         assert_eq!(dummy_release(dummy), 1);
@@ -2126,6 +2154,30 @@ mod upload_tests {
 #[cfg(test)]
 mod priority_tests {
     use super::*;
+
+    #[test]
+    fn submission_claims_once_and_preserves_batch_and_background_order() {
+        let [a, b, c, d, e] = std::array::from_fn(|_| Arc::new(Recording::new(0)));
+        let mut ready = VecDeque::from([a.clone(), b.clone(), c.clone(), d.clone()]);
+        assert!(claim_batch(&mut ready, std::slice::from_ref(&e)).is_none());
+        let claimed = claim_batch(&mut ready, &[d.clone(), e, b.clone(), d.clone()]).unwrap();
+        assert!(Arc::ptr_eq(&claimed, &d));
+        assert_eq!(ready.len(), 3);
+        for (actual, expected) in ready.iter().zip([&b, &a, &c]) {
+            assert!(Arc::ptr_eq(actual, expected));
+        }
+    }
+
+    #[test]
+    fn close_wait_handles_early_completion_and_bounded_rechecks() {
+        let rec = Recording::new(0);
+        rec.wait_for_close();
+        assert!(!rec.done());
+        assert_eq!(rec.waiters.load(Acquire), 0);
+        rec.done.store(true, Release);
+        rec.wait_for_close();
+        assert_eq!(rec.waiters.load(Acquire), 0);
+    }
 
     #[test]
     fn early_priority_is_stable_and_normal_work_stays_fifo() {

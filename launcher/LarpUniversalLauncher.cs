@@ -3249,6 +3249,8 @@ namespace AmerLauncher
             env.Remove("LARP_SUBMIT_AHEAD");
             env.Remove("LARP_FG_FENCE_CAP");
             env.Remove("LARP_LOREN_PROFILE");
+            env.Remove("LARP_THIN_IDEAL");
+            ApplyStorageDefaults(env, processors);
             env["LARP_TEXTURE_AT_CACHE"] = "1";
             env["LARP_SEND_AS_PREPARED"] = "1";
             env["LARP_DEFER_LISTS"] = "auto";
@@ -3258,6 +3260,12 @@ namespace AmerLauncher
                 env["LARP_CORES"] = "free";
                 env["LARP_THIN_THREADS"] = "4";
             }
+        }
+
+        private static void ApplyStorageDefaults(Dictionary<string, string> env, int processors)
+        {
+            env["LARP_DSTORAGE_WORKERS"] = Math.Max(2, Math.Min(4, processors / 3)).ToString(CultureInfo.InvariantCulture);
+            env["LARP_DSTORAGE_STAGING_MB"] = "32";
         }
 
         // Only change the environment of this run. In particular, leave the
@@ -3298,10 +3306,13 @@ namespace AmerLauncher
                 !env.ContainsKey("LARP_FRAME_GENERATOR") || env["LARP_FRAME_GENERATOR"] != "dlss") return;
 
             // Keep all six translators active. Auto can switch back to
-            // translating on game threads. Leave CPU placement to Windows.
+            // translating on game threads. Ideal cores never limit affinity.
             env["LARP_CORES"] = "free";
             env["LARP_DEFER_LISTS"] = "1";
             env["LARP_THIN_THREADS"] = "6";
+            env["LARP_THIN_IDEAL"] = "1";
+            env["LARP_DSTORAGE_WORKERS"] = "6";
+            env["LARP_DSTORAGE_STAGING_MB"] = "64";
             env["LARP_THIN_EARLY_PRIORITY"] = "1";
             env["LARP_FG_FENCE_CAP"] = "adaptive";
             env["LARP_LOREN_PROFILE"] = "1";
@@ -3520,8 +3531,7 @@ namespace AmerLauncher
             int dstorageCap = ComputeDstorageCapGb(freeGb);
             env["MIMALLOC_PURGE_DELAY"] = "10";
             env["LARP_DSTORAGE_CACHE_GB"] = dstorageCap.ToString(CultureInfo.InvariantCulture);
-            env["LARP_DSTORAGE_WORKERS"] = Math.Max(2, Math.Min(4, _logicalCores / 3)).ToString(CultureInfo.InvariantCulture);
-            env["LARP_DSTORAGE_STAGING_MB"] = "32";
+            if (precompile) ApplyStorageDefaults(env, _logicalCores);
             env["LARP_KEEP_WORLD_LOAD"] = "1";
             env["LARP_XMA_PRIORITY"] = "1";
             env["LARP_TITLE_WATCHDOG"] = "0";

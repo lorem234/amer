@@ -638,6 +638,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
+        if larp_gpu::play_profile::enabled() {
+            let staging_mib = scheduler.lock().staging >> 20;
+            tracing::info!(workers = started, requested = workers, staging_mib, "dstorage: streaming profile started");
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });

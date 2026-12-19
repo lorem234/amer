@@ -6,7 +6,8 @@ use std::sync::{OnceLock, mpsc};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
 use windows_sys::Win32::System::Threading::{
-    GetProcessIdOfThread, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessorNumber, GetCurrentThread, GetProcessIdOfThread, GetThreadTimes,
+    OpenThread, SetThreadIdealProcessor, THREAD_QUERY_LIMITED_INFORMATION,
 };
 
 pub(crate) struct Role(AtomicU32);
@@ -24,9 +25,80 @@ pub(crate) static RENDER: Role = Role::EMPTY;
 pub(crate) static SUBMIT: Role = Role::EMPTY;
 static WORKERS: [Role; 32] = [const { Role::EMPTY }; 32];
 
+struct CorePlan {
+    preferred: Vec<u32>,
+    fast: u64,
+}
+
+fn core_plan(mut cores: Vec<(u8, u64)>, allowed: u64) -> Option<CorePlan> {
+    for (_, mask) in &mut cores {
+        *mask &= allowed;
+    }
+    cores.retain(|&(_, mask)| mask != 0);
+    cores.sort_by_key(|&(class, _)| std::cmp::Reverse(class));
+    let fastest = cores.first()?.0;
+    if fastest == cores.last()?.0 {
+        return None;
+    }
+    let mut used = 0;
+    let mut fast = 0;
+    let mut preferred = Vec::new();
+    for (class, mask) in cores {
+        if mask & used != 0 {
+            return None;
+        }
+        used |= mask;
+        if class == fastest {
+            fast |= mask;
+        }
+        // Only one logical processor per physical core, even with SMT.
+        preferred.push(mask.trailing_zeros());
+    }
+    Some(CorePlan { preferred, fast })
+}
+
+static PLAN: OnceLock<CorePlan> = OnceLock::new();
+
+/// Single-group Windows topology (efficiency class, processor mask).
+/// Ideal processors are preferences only. Never change thread affinity.
+pub fn suggest_translation_cores(cores: Vec<(u8, u64)>, allowed: u64) {
+    if let Some(plan) = core_plan(cores, allowed) {
+        tracing::info!(order = ?plan.preferred, fast_mask = plan.fast, allowed, "translation worker preferences");
+        let _ = PLAN.set(plan);
+    } else {
+        tracing::info!("translation workers: no distinct core classes, using Windows defaults");
+    }
+}
+
 pub(crate) fn worker_started(index: usize) {
     if let Some(worker) = WORKERS.get(index) {
         worker.note();
+    }
+    if let Some(&cpu) = PLAN.get().and_then(|plan| plan.preferred.get(index)) {
+        // SAFETY: the pseudo-handle refers to this worker. The CPU comes
+        // from the group-zero process mask and is less than 64.
+        if unsafe { SetThreadIdealProcessor(GetCurrentThread(), cpu) } == u32::MAX {
+            tracing::warn!(index, cpu, "translation worker preference declined");
+        }
+    }
+}
+
+#[repr(align(64))]
+struct Placement {
+    fast: AtomicU32,
+    other: AtomicU32,
+}
+static SAMPLES: [Placement; 32] = [const {
+    Placement { fast: AtomicU32::new(0), other: AtomicU32::new(0) }
+}; 32];
+
+// One sample when taking a recording, never per command or draw.
+pub(crate) fn sample_worker(index: usize) {
+    if let (Some(plan), Some(s)) = (PLAN.get(), SAMPLES.get(index)) {
+        // SAFETY: queries the calling thread and takes no pointers.
+        let cpu = unsafe { GetCurrentProcessorNumber() };
+        let counter = if cpu < 64 && plan.fast & (1u64 << cpu) != 0 { &s.fast } else { &s.other };
+        counter.fetch_add(1, Relaxed);
     }
 }
 
@@ -75,6 +147,16 @@ pub(super) struct Sampler {
 
 impl Sampler {
     pub(super) fn report(&mut self, seconds: f64) {
+        if PLAN.get().is_some() {
+            let counts: Vec<_> = SAMPLES.iter().enumerate().filter_map(|(i, s)| {
+                let fast = s.fast.swap(0, Relaxed);
+                let other = s.other.swap(0, Relaxed);
+                (fast != 0 || other != 0).then(|| format!("list-{i}={fast}/{other}"))
+            }).collect();
+            if !counts.is_empty() {
+                tracing::info!("translation placement (fast/other recording starts): {}", counts.join(" "));
+            }
+        }
         let mut entries = Vec::new();
         let mut add = |name: &str, role: &Role, previous: &mut Option<Sample>| {
             let next = read(role.0.load(Relaxed));
@@ -183,6 +265,20 @@ pub(super) fn sample_process() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferences_obey_process_mask_and_avoid_smt_siblings() {
+        let cores = vec![(0, 256), (1, 3), (1, 12), (1, 48), (1, 192), (0, 512), (0, 1024), (0, 2048)];
+        let plan = core_plan(cores.clone(), 4095).unwrap();
+        assert_eq!(&plan.preferred[..6], &[0, 2, 4, 6, 8, 9]);
+        assert_eq!(plan.fast, 255);
+        let limited = core_plan(cores.clone(), 2 | 512).unwrap();
+        assert_eq!(limited.preferred, [1, 9]);
+        assert_eq!(limited.fast, 2);
+        assert!(core_plan(cores, 255).is_none());
+        assert!(core_plan(vec![], 0).is_none());
+        assert!(core_plan(vec![(0, 1), (1, 3)], 3).is_none());
+    }
 
     #[test]
     fn measures_cpu_time_only_across_matching_samples() {

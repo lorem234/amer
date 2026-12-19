@@ -263,6 +263,13 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    if mode() == Mode::Free && std::env::var("LARP_THIN_IDEAL").as_deref() == Ok("1") {
+        if let (Ok(cores), Some(allowed)) = (classed_cores(), process_mask()) {
+            larp_gpu::suggest_translation_cores(cores, allowed as u64);
+        } else {
+            tracing::info!("translation workers: topology unavailable, leaving placement to Windows");
+        }
+    }
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
         if slow_to().is_some() {
@@ -309,7 +316,7 @@ fn bound_to() -> Option<usize> {
     *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
 }
 
-fn chosen() -> Option<usize> {
+fn process_mask() -> Option<usize> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -317,6 +324,11 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
+    Some(allowed)
+}
+
+fn chosen() -> Option<usize> {
+    let allowed = process_mask()?;
     let Some(better) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;

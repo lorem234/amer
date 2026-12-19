@@ -115,6 +115,7 @@ jobs:
           $normal['LARP_UPSCALER_SCALE'] = '0.58'
           $seriesSchedule.Invoke($null, [object[]]@($normal,16,'Intel64 GenuineIntel'))
           if ($normal['LARP_DEFER_LISTS'] -ne 'auto' -or $normal['LARP_THIN_THREADS'] -ne '4' -or
+              $normal.ContainsKey('LARP_THIN_IDEAL') -or $normal['LARP_DSTORAGE_STAGING_MB'] -ne '32' -or
               $normal.ContainsKey('LARP_FG_FENCE_CAP') -or $normal.ContainsKey('LARP_LOREN_PROFILE')) {
               throw 'Changed scheduling on a different CPU'
           }
@@ -122,6 +123,8 @@ jobs:
           $seriesSchedule.Invoke($null, [object[]]@($normal,12,'Intel64 GenuineIntel'))
           if ($normal.ContainsKey('LARP_SUBMIT_AHEAD') -or $normal['LARP_DEFER_LISTS'] -ne '1' -or
               $normal['LARP_CORES'] -ne 'free' -or $normal['LARP_THIN_THREADS'] -ne '6' -or
+              $normal['LARP_THIN_IDEAL'] -ne '1' -or $normal['LARP_DSTORAGE_WORKERS'] -ne '6' -or
+              $normal['LARP_DSTORAGE_STAGING_MB'] -ne '64' -or
               $normal['LARP_FG_FENCE_CAP'] -ne 'adaptive' -or $normal['LARP_LOREN_PROFILE'] -ne '1' -or
               $normal['LARP_SEND_AS_PREPARED'] -ne '0' -or $normal['LARP_UI_HALF'] -ne '1' -or
               $normal['LARP_LAUNCHER_F10'] -ne 'managed' -or $normal['LARP_UPSCALER_SCALE'] -ne '0.58' -or
@@ -141,6 +144,8 @@ jobs:
               $vars['LARP_CORES'] -ne 'free' -or $vars['LARP_REFLEX'] -ne 'on' -or
               $vars.ContainsKey('LARP_SUBMIT_AHEAD') -or $vars['LARP_DEFER_LISTS'] -ne '1' -or
               $vars['LARP_THIN_THREADS'] -ne '6' -or $vars['LARP_SEND_AS_PREPARED'] -ne '0' -or
+              $vars['LARP_THIN_IDEAL'] -ne '1' -or $vars['LARP_DSTORAGE_WORKERS'] -ne '6' -or
+              $vars['LARP_DSTORAGE_STAGING_MB'] -ne '64' -or
               $vars['LARP_FG_FENCE_CAP'] -ne 'adaptive' -or $vars['LARP_LOREN_PROFILE'] -ne '1' -or
               $vars.ContainsKey('LARP_TIER_A_TUNE') -or $vars.ContainsKey('LARP_EXTREME_TUNE')) {
               throw 'Series S DLSS 2x profile mismatch'
@@ -148,7 +153,8 @@ jobs:
           $launcher.Invoke($null, [object[]]@($vars,$false,'on',12,'Intel64 GenuineIntel'))
           if ($vars['LARP_FRAME_GENERATION'] -ne 'off' -or $vars.ContainsKey('LARP_FRAME_GENERATOR') -or
               $vars.ContainsKey('LARP_SUBMIT_AHEAD') -or $vars.ContainsKey('LARP_FG_FENCE_CAP') -or
-              $vars.ContainsKey('LARP_LOREN_PROFILE')) {
+              $vars.ContainsKey('LARP_THIN_IDEAL') -or $vars['LARP_DSTORAGE_STAGING_MB'] -ne '32' -or
+              [int]$vars['LARP_DSTORAGE_WORKERS'] -gt 4 -or $vars.ContainsKey('LARP_LOREN_PROFILE')) {
               throw 'Series S retained frame generation after switching off'
           }
           $vars = $direct

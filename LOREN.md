@@ -47,7 +47,14 @@ Compare `fps`, `times between presents` and `card memory` at similar draw counts
 
 In the one-second `adaptive FG` lines, `depth=1` waits for the newest checkpoint and `depth=2` allows the next CPU update while the GPU finishes that frame. `advanced` counts updates in the preceding interval that could skip this wait because the older checkpoint had completed. `room=false` means memory headroom was insufficient or unavailable.
 
-The six-worker DLSS 2× launcher profile enables `LARP_LOREN_PROFILE=1` on the e67ac04 renderer. Normal Play writes these measurements to the local log at roughly five-second intervals.
+On a 12-thread Intel host, standard Series S at 1920×1080 with DLSS, a 30 FPS cap and DLSS 2× uses six rendering workers and adaptive GPU waits. Normal Play also requests six DirectStorage workers and 64 MiB of staging. Check `dstorage: streaming profile started` for the actual worker count and staging size.
+
+With `LARP_THIN_IDEAL=1`, Windows receives a preferred logical processor for each rendering worker on a hybrid CPU. Preferences use separate physical cores, starting with the fastest class. All allowed processors remain available. If the topology is unavailable or uniform, Windows chooses placement without hints.
+
+The six-worker DLSS 2× profile enables `LARP_LOREN_PROFILE=1`. Normal Play writes these measurements to the local log at roughly five-second intervals.
+
+* **Translation placement** counts recording starts sampled on the fastest and other core classes for each worker. These samples do not measure CPU time.
+* **Submission waits** wake on list completion. `submit_timeouts` counts 8 ms recovery checks. Compare drain milliseconds per rendered frame at similar draw counts, since fewer wakeups alone do not establish a speedup.
 
 * **Top thread CPU** ranks the twelve busiest threads in the game process. Match IDs to the role line. Each percentage uses one logical processor as 100%. The background sampler needs two readings and excludes new or recycled thread IDs until the next interval.
 * **Translation profile** shows commands scanned, chunks, elapsed milliseconds per rendered frame and the longest chunk for each worker. `inline` combines work done outside the translation pool. **Translation waits** shows the number, milliseconds per frame and longest duration of submission drains and sleeps. A drain includes inline work and submission sleeps.
