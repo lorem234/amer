@@ -85,6 +85,8 @@ jobs:
           $normal = [Collections.Generic.Dictionary[string,string]]::new()
           $normal['LARP_FRAME_GENERATION'] = '2x'
           $normal['LARP_UPSCALER'] = 'dlss'
+          $storage = $type.GetMethod('ApplyStorageDefaults', [Reflection.BindingFlags]'NonPublic, Static')
+          $storage.Invoke($null, [object[]]@($normal,12))
           $schedule = $type.GetMethod('ApplyScheduling', [Reflection.BindingFlags]'NonPublic, Static')
           $schedule.Invoke($null, [object[]]@($normal,12,'Intel64 GenuineIntel'))
           if ($normal['LARP_CORES'] -ne 'free' -or $normal['LARP_THIN_THREADS'] -ne '4' -or
@@ -116,6 +118,7 @@ jobs:
           $seriesSchedule.Invoke($null, [object[]]@($normal,16,'Intel64 GenuineIntel'))
           if ($normal['LARP_DEFER_LISTS'] -ne 'auto' -or $normal['LARP_THIN_THREADS'] -ne '4' -or
               $normal.ContainsKey('LARP_THIN_IDEAL') -or $normal['LARP_DSTORAGE_STAGING_MB'] -ne '32' -or
+              $normal['LARP_DSTORAGE_WORKERS'] -ne '4' -or
               $normal.ContainsKey('LARP_FG_FENCE_CAP') -or $normal.ContainsKey('LARP_LOREN_PROFILE')) {
               throw 'Changed scheduling on a different CPU'
           }

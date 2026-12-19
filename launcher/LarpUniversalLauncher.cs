@@ -3249,8 +3249,9 @@ namespace AmerLauncher
             env.Remove("LARP_SUBMIT_AHEAD");
             env.Remove("LARP_FG_FENCE_CAP");
             env.Remove("LARP_LOREN_PROFILE");
-            env.Remove("LARP_THIN_IDEAL");
-            ApplyStorageDefaults(env, processors);
+            // A reused launcher environment can still carry the 2x overrides.
+            // The standalone Series S script chooses its own storage defaults.
+            if (env.Remove("LARP_THIN_IDEAL")) ApplyStorageDefaults(env, processors);
             env["LARP_TEXTURE_AT_CACHE"] = "1";
             env["LARP_SEND_AS_PREPARED"] = "1";
             env["LARP_DEFER_LISTS"] = "auto";
@@ -3531,7 +3532,7 @@ namespace AmerLauncher
             int dstorageCap = ComputeDstorageCapGb(freeGb);
             env["MIMALLOC_PURGE_DELAY"] = "10";
             env["LARP_DSTORAGE_CACHE_GB"] = dstorageCap.ToString(CultureInfo.InvariantCulture);
-            if (precompile) ApplyStorageDefaults(env, _logicalCores);
+            ApplyStorageDefaults(env, _logicalCores);
             env["LARP_KEEP_WORLD_LOAD"] = "1";
             env["LARP_XMA_PRIORITY"] = "1";
             env["LARP_TITLE_WATCHDOG"] = "0";
