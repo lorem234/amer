@@ -847,6 +847,7 @@ const OP_CLEANUP: u32 = 4;
 /// Host work runs outside the title queue. Keep its completion port alive
 /// and count the operation even when the title only waits for status.
 struct PendingCompletion {
+    started: Instant,
     queue: Arc<Queue>,
     routine: Option<CompletionRoutine>,
     work: WorkGuard,
@@ -961,6 +962,7 @@ fn register(
             let queue = queue(handle).ok_or(E_INVALIDARG)?;
             let work = queue.accounting.try_acquire_work().ok_or(E_ABORT)?;
             state.pending = Some(PendingCompletion {
+                started: Instant::now(),
                 queue,
                 routine,
                 work,
@@ -1100,7 +1102,16 @@ fn publish_call(
     // Read and retain before publishing: once the status is set (or `OP_CLEANUP`
     // runs), the title may free the block and close its queue handle (larp #5490).
     let (completion_queue, routine, pending_work) = match pending {
-        Some(pending) => (Some(pending.queue), pending.routine, Some(pending.work)),
+        Some(pending) => {
+            // Host status submissions currently carry game saves. The
+            // winning status can be cancellation even if the writer succeeds.
+            if result < 0 {
+                tracing::warn!(hresult = format_args!("0x{:08X}", result as u32),
+                    elapsed_ms = pending.started.elapsed().as_millis() as u64,
+                    "game save: asynchronous status failed or cancelled");
+            }
+            (Some(pending.queue), pending.routine, Some(pending.work))
+        }
         // SAFETY: an ordinary provider's block is live until publication.
         // A host call's original queue handle may already be closed.
         None => unsafe {

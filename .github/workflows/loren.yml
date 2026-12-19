@@ -38,6 +38,9 @@ jobs:
       - name: Test weather transitions, season synchronization and hook rollback
         run: |
           cargo test --locked -p larp --bin larp -- weather::tests::
+      - name: Test save history, recovery, cancellation and shutdown
+        run: |
+          cargo test --locked -p larp-hle --lib -- --test-threads=1 xgamesave:: pending_status_
       - name: Test controller-only mode, cursor scope and storage queue timing
         env:
           LARP_LOREN_PROFILE: '1'

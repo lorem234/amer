@@ -82,8 +82,17 @@ impl Controller {
         let waits = std::mem::take(&mut self.waits);
         let wait_ms = std::mem::take(&mut self.wait_us) as f64 / 1000.0 / frames.max(1.0);
         let Some(busy) = busy else { return self.recover() };
-        if !room || fps < 8.0 || !(25.0..96.0).contains(&busy) {
+        if !fps.is_finite() || fps < 8.0 || !(25.0..96.0).contains(&busy) {
             return self.recover();
+        }
+        if !room {
+            // Pressure always closes the queue. Do not restart a three
+            // second cooldown on every sample with no room. Two fresh
+            // blocked samples are still required once headroom returns.
+            self.overlap = false;
+            self.streak = 0;
+            self.cooldown = self.cooldown.saturating_sub(1);
+            return;
         }
         if self.cooldown != 0 {
             self.cooldown -= 1;
@@ -175,6 +184,23 @@ mod tests {
             c.second(20.0, 20.0, Some(72.0), true);
             assert_eq!(c.depth(), 1);
         }
+    }
+
+    #[test]
+    fn pressure_recovery_needs_two_fresh_samples_without_rearming_cooldown() {
+        let mut c = Controller::NEW;
+        blocked(&mut c);
+        blocked(&mut c);
+        for _ in 0..5 {
+            c.second(20.0, 20.0, Some(80.0), false);
+            assert_eq!(c.depth(), 1);
+        }
+        blocked(&mut c);
+        assert_eq!(c.depth(), 1);
+        blocked(&mut c);
+        assert_eq!(c.depth(), 2);
+        c.second(20.0, 20.0, Some(80.0), false);
+        assert_eq!(c.target(23, Some(19)), 23);
     }
 
     #[test]

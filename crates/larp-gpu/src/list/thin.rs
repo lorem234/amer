@@ -230,9 +230,9 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Direct-mapped hints only. Every hit is pinned through CLOSE by
-    /// refs here or in the recording. Collisions just add a reference.
-    pinned: [usize; 16],
+    /// Two ways avoid repeated AddRef/Release for alternating bindings
+    /// mapping to the same slot. Both stay pinned through CLOSE.
+    pinned: [[usize; 2]; 16],
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -257,13 +257,14 @@ impl Front {
         }
         let addr = ptr as usize;
         let slot = ((addr >> 4) ^ (addr >> 12)) & 15;
-        if addr == self.pinned[slot] {
+        let pair = &mut self.pinned[slot];
+        if pair.contains(&addr) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.pinned[slot] = addr;
+        *pair = [addr, pair[0]];
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -284,7 +285,7 @@ impl Front {
             }
         }
         self.words.clear();
-        self.pinned.fill(0);
+        self.pinned.fill([0; 2]);
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -1039,8 +1040,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         Direct(This),
         Deferred(Arc<Recording>),
     }
-    let mut slots = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    // Most batches are short. Keep their bookkeeping on the stack and
+    // retain just one Arc per outstanding list in the pending set.
+    let mut slots = smallvec::SmallVec::<[Slot; 8]>::with_capacity(lists.len());
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     for &l in lists {
         if !is_front(l) {
             slots.push(Slot::Direct(l));
@@ -1052,11 +1055,18 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         front.close();
         front.submitted = true;
-        if let Some(recording) = front.recording.clone() {
-            if !recording.done() {
+        if let Some(recording) = &front.recording {
+            if recording.done() {
+                // CLOSE published the back pointer. The front still owns
+                // the recording until the title can reset this list.
+                let back = recording.back();
+                if !back.is_null() {
+                    slots.push(Slot::Direct(back));
+                }
+            } else {
                 pending.push(recording.clone());
+                slots.push(Slot::Deferred(recording.clone()));
             }
-            slots.push(Slot::Deferred(recording));
         }
     }
     if !pending.is_empty() {
@@ -2122,6 +2132,11 @@ mod upload_tests {
         // Repeated consecutive bind is deduplicated (still 1 retained ref).
         super::set_pipeline(this, dummy);
         assert_eq!(list.thin.refs.len(), 1);
+        let addr = dummy as usize;
+        let bucket = ((addr >> 4) ^ (addr >> 12)) & 15;
+        list.thin.pinned[bucket].swap(0, 1);
+        list.thin.retain(dummy);
+        assert_eq!(list.thin.refs.len(), 1, "second way is pinned as well");
         // The working set survives transfer to the recording but never
         // carries a pointer into the next recording.
         let recording = list.thin.recording.clone().unwrap();

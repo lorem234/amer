@@ -685,8 +685,9 @@ fn reap_expired_pc_locked(pool: &mut Pool, now: Instant, force_immediate: bool, 
     }
 }
 
-fn idle_card_spare(empty: bool, since: Option<Instant>, now: Instant) -> bool {
-    empty && since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(2))
+fn idle_card_spare(empty: bool, since: Option<Instant>, now: Instant, urgent: bool) -> bool {
+    let hold = if urgent { Duration::from_millis(250) } else { Duration::from_secs(2) };
+    empty && since.is_some_and(|t| now.saturating_duration_since(t) >= hold)
 }
 
 /// Reclaims extra empty PC (`Upload`, `ReadBack`, `Shared`) heaps whose 60 s
@@ -700,6 +701,7 @@ pub(crate) fn trim_idle() {
     // Local memory can be exhausted while shared memory has ample room.
     // Sample outside the pool lock. Let short gaps reuse their spare.
     let card_tight = crate::cardmem::over_target();
+    let urgent = crate::cardmem::pressure_level() >= 3;
     let mut card_spares = Vec::new();
     let retain_upload = crate::perf_flags::upload_heap_retain();
     let now = Instant::now();
@@ -710,10 +712,10 @@ pub(crate) fn trim_idle() {
             let force = kind == Kind::Upload && (!retain_upload || pressure);
             reap_expired_pc_locked(&mut pools[kind as usize], now, force, &mut released);
         }
-        if card_tight {
+        if card_tight || urgent {
             for kind in [Kind::Card, Kind::CardTiles, Kind::CardRtTiles] {
                 for slot in &mut pools[kind as usize].heaps {
-                    if let Some(heap) = slot.take_if(|h| idle_card_spare(h.empty(), h.empty_since, now)) {
+                    if let Some(heap) = slot.take_if(|h| idle_card_spare(h.empty(), h.empty_since, now, urgent)) {
                         card_spares.push(heap);
                     }
                 }
@@ -1037,10 +1039,14 @@ mod tests {
     fn only_long_idle_empty_card_spares_can_be_trimmed() {
         let start = Instant::now();
         let now = start + Duration::from_secs(2);
-        assert!(!idle_card_spare(false, Some(start), now));
-        assert!(!idle_card_spare(true, None, now));
-        assert!(!idle_card_spare(true, Some(now), now));
-        assert!(idle_card_spare(true, Some(start), now));
+        for urgent in [true, false] {
+            assert!(!idle_card_spare(false, Some(start), now, urgent));
+            assert!(!idle_card_spare(true, None, now, urgent));
+            assert!(!idle_card_spare(true, Some(now), now, urgent));
+            assert!(idle_card_spare(true, Some(start), now, urgent));
+            let recent = now - Duration::from_millis(300);
+            assert_eq!(idle_card_spare(true, Some(recent), now, urgent), urgent);
+        }
     }
 
     const OOM: Option<HRESULT> = Some(HRESULT(crate::object::E_OUTOFMEMORY));

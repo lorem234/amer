@@ -46,7 +46,8 @@
 //! - A smaller chunk gets 4 KiB slots in a small page (one 64 KiB page of 16
 //!   slots); a chunk of the CPU (a resource map's virtual chunk) and one of
 //!   the GPU (a physical chunk) never share a page. The first run of free
-//!   slots that fits is taken, in the lowest page that has one.
+//!   slots that fits is taken. Prefer the lowest page, except near the
+//!   automatic budget where we preserve larger runs for larger chunks.
 //! - A map with a page count (`small_pages`, the trim of its last virtual
 //!   chunk) gives back all of that chunk but its first slots: its page
 //!   becomes a small page whose first `small_pages` slots stay handed out.
@@ -764,11 +765,13 @@ impl State {
         self.index(page, s, true);
     }
 
-    fn reuse_slots(&mut self, n: u32, gpu: bool) -> Option<usize> {
+    fn reuse_slots(&mut self, n: u32, gpu: bool, tight: bool) -> Option<usize> {
         if n > 15 { return None; }
-        let page = (n as usize..=16)
-            .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
-            .min()?;
+        let mut fits = self.runs[usize::from(gpu)][n as usize..=16].iter()
+            .filter_map(|run| run.first().copied());
+        // The run index is already ordered by size. No scan of live pages,
+        // no relocation, and the two address classes remain disjoint.
+        let page = if tight { fits.next() } else { fits.min() }?;
         let mut s = self.small[&page];
         let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
         s.used |= (((1u32 << n) - 1) as u16) << slot;
@@ -778,7 +781,9 @@ impl State {
 
     /// Reuse existing slots before charging a new page to the pool.
     fn slots(&mut self, t: &Locked, n: u32, gpu: bool, blocks: u64) -> Option<usize> {
-        if let Some(at) = self.reuse_slots(n, gpu) {
+        let tight = BUDGET_FROM.load(Relaxed) == BUDGET_AUTO
+            && t.budget().saturating_sub(t.used()).saturating_sub(blocks) <= 128 << 20;
+        if let Some(at) = self.reuse_slots(n, gpu, tight) {
             return Some(at);
         }
         let asked = u64::from(n) * SLOT as u64;
@@ -1068,10 +1073,11 @@ const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
 struct RetryBurst {
     start: Option<std::time::Instant>,
     failures: u32,
+    last_timeout: Option<std::time::Instant>,
 }
 
 impl RetryBurst {
-    const EMPTY: Self = Self { start: None, failures: 0 };
+    const EMPTY: Self = Self { start: None, failures: 0, last_timeout: None };
     const LIMIT: u32 = 32;
     const WINDOW: Duration = Duration::from_millis(2);
 
@@ -1081,7 +1087,11 @@ impl RetryBurst {
             self.failures = 0;
         }
         self.failures += 1;
-        if self.failures < Self::LIMIT {
+        // A timed-out burst followed by more failed probes in the same
+        // frame is likely a retry loop. Leave the first 16 probes alone.
+        let sustained = self.last_timeout.is_some_and(|t| now.duration_since(t) < Duration::from_millis(16));
+        let limit = if sustained { REFUSAL_SPIN_THRESHOLD + 1 } else { Self::LIMIT };
+        if self.failures < limit {
             return false;
         }
         *self = Self::EMPTY;
@@ -1171,8 +1181,12 @@ fn backoff_refusal_with_hook(
         RETRY_BURST.set(burst);
         return None;
     }
-    RETRY_BURST.set(RetryBurst::EMPTY);
-    Some(kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait))
+    let end = kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+    RETRY_BURST.set(RetryBurst {
+        last_timeout: (end == WaitEnd::Timeout).then(std::time::Instant::now),
+        ..RetryBurst::EMPTY
+    });
+    Some(end)
 }
 
 fn backoff_refusal(kind: RefusalKind, epoch: u64) {
@@ -2102,23 +2116,46 @@ mod tests {
         assert_eq!(order.as_slice(), &[1, 3, 0, 2]);
         let mut at = [0; 4];
         for &i in &order[..2] {
-            at[i] = st.reuse_slots(slots_for(sizes[i]), i >= 2).unwrap();
+            at[i] = st.reuse_slots(slots_for(sizes[i]), i >= 2, true).unwrap();
         }
         assert_eq!(at, [0, st.address(1) + 8 * SLOT, 0, st.address(2)]);
         assert_eq!(st.counted, 0);
-        assert_eq!(st.reuse_slots(1, false), None);
-        assert_eq!(st.reuse_slots(1, true), None);
+        assert_eq!(st.reuse_slots(1, false, true), None);
+        assert_eq!(st.reuse_slots(1, true, true), None);
     }
 
     #[test]
     fn small_stream_reuses_paid_slots_without_mixing_classes_or_charging_pages() {
         let mut st = State::new(0x10000, 4);
         st.set_small(1, Small { gpu: false, used: 0x00ff });
-        assert_eq!(st.reuse_slots(8, true), None);
-        assert_eq!(st.reuse_slots(9, false), None);
-        assert_eq!(st.reuse_slots(8, false), Some(st.address(1) + 8 * SLOT));
-        assert_eq!(st.reuse_slots(1, false), None);
+        assert_eq!(st.reuse_slots(8, true, false), None);
+        assert_eq!(st.reuse_slots(9, false, false), None);
+        assert_eq!(st.reuse_slots(8, false, false), Some(st.address(1) + 8 * SLOT));
+        assert_eq!(st.reuse_slots(1, false, false), None);
         assert_eq!(st.counted, 0);
+    }
+
+    #[test]
+    fn small_stream_tight_pool_preserves_large_paid_run() {
+        let mut st = State::new(0x10000, 4);
+        st.set_small(1, Small { gpu: true, used: 0x00ff });
+        st.set_small(2, Small { gpu: true, used: 0xfffc });
+        assert_eq!(st.reuse_slots(2, true, true), Some(st.address(2)));
+        assert_eq!(st.reuse_slots(8, true, true), Some(st.address(1) + 8 * SLOT));
+        assert_eq!(st.counted, 0);
+    }
+
+    #[test]
+    fn refusal_backoff_shortens_only_sustained_retry_bursts() {
+        let start = Instant::now();
+        for (delay, expected) in [(1, REFUSAL_SPIN_THRESHOLD + 1), (20, RetryBurst::LIMIT)] {
+            let mut burst = RetryBurst { last_timeout: Some(start), ..RetryBurst::EMPTY };
+            let now = start + Duration::from_millis(delay);
+            for _ in 1..expected {
+                assert!(!burst.refused(now));
+            }
+            assert!(burst.refused(now));
+        }
     }
 
     #[test]

@@ -197,14 +197,49 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let Some(layout::Manifest { name, display, blobs, blob_sizes }) = layout::complete_manifest(&path)? else {
             continue;
         };
-        for old in &committed[i + 1..] {
-            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+        // Slot history is rotated only after a successful write. Quota
+        // queries and reads must never discard recovery points.
+        if !keep_history(&name) {
+            for old in &committed[i + 1..] {
+                let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+            }
         }
         return Ok(Some(Version { dir: path, highest, name, display, blobs, blob_sizes }));
     }
     if highest == 0 { Ok(None) } else {
         Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
     }
+}
+
+fn keep_history(name: &str) -> bool {
+    name.strip_prefix("SARC").is_some_and(|n| n.len() == 4 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// Verify the published version first. Never count an incomplete older
+// version as a recovery point or prune past an unreadable directory.
+fn rotate_history(dir: &Path, number: u64) -> std::io::Result<()> {
+    let mut older = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(n) = version_number(&entry.file_name().to_string_lossy())
+            && n < number && entry.file_type()?.is_dir()
+        {
+            older.push(n);
+        }
+    }
+    older.sort_unstable_by(|a, b| b.cmp(a));
+    let mut retained = 0;
+    for n in older {
+        let path = dir.join(format!("v{n}"));
+        if layout::complete_manifest(&path)?.is_some() {
+            if retained < 3 {
+                retained += 1;
+            } else {
+                std::fs::remove_dir_all(path)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The version of container `name` in `dir`; none for a missing container
@@ -239,7 +274,7 @@ fn retry_win_fs<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Resul
             Err(e)
                 if attempt < DELAYS_MS.len()
                     && (e.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION))) =>
+                        || matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | 33))) =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
                 attempt += 1;
@@ -263,29 +298,51 @@ fn commit(
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
-    if staged.exists() {
-        retry_win_fs(|| std::fs::remove_dir_all(&staged))?;
+    // Retrying a whole unpublished staging directory is safe even after
+    // a partial write. Never repeat a published update.
+    retry_win_fs(|| stage(&staged, name, display, blobs))?;
+    let target = dir.join(format!("v{number}"));
+    retry_win_fs(|| std::fs::rename(&staged, &target))?;
+    Ok(())
+}
+
+fn stage(staged: &Path, name: &str, display: &str, blobs: &[(&str, Source<'_>)]) -> std::io::Result<()> {
+    if staged.try_exists()? {
+        std::fs::remove_dir_all(staged)?;
     }
-    std::fs::create_dir_all(&staged)?;
+    std::fs::create_dir_all(staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(path)?;
+        let mut file = std::fs::File::create_new(path)?;
         file.write_all(data)?;
         file.sync_all()
     };
+    let mut sizes = Vec::with_capacity(blobs.len() * 8);
     for (i, (_, source)) in blobs.iter().enumerate() {
         let path = staged.join(i.to_string());
-        match source {
-            Source::Data(data) => write(path, data)?,
+        let size = match source {
+            Source::Data(data) => {
+                write(path.clone(), data)?;
+                data.len() as u64
+            }
             // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| copy_flushed(from, &path))?,
+            Source::Kept(from) => {
+                std::fs::hard_link(from, &path).or_else(|_| copy_flushed(from, &path))?;
+                std::fs::metadata(from)?.len()
+            }
+        };
+        if std::fs::metadata(path)?.len() != size {
+            return Err(std::io::ErrorKind::InvalidData.into());
         }
+        sizes.extend_from_slice(&size.to_le_bytes());
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
+    // Only game slots carry the additional recovery metadata. Leave
+    // externally editable profile containers in their original format.
+    if keep_history(name) {
+        write(staged.join(layout::BLOB_SIZES), &sizes)?;
+    }
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    let target = dir.join(format!("v{number}"));
-    retry_win_fs(|| std::fs::rename(&staged, &target))?;
     Ok(())
 }
 
@@ -524,7 +581,7 @@ impl Update {
     /// Apply as one new version. Returning releases the turn before
     /// publishing status, which can run title code immediately.
     fn apply(&self, _turn: order::Turn<'_>) -> HRESULT {
-        let mut current = match current(&self.dir) {
+        let mut current = match retry_win_fs(|| current(&self.dir)) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return io_error!("load_update_base", e),
@@ -589,8 +646,20 @@ impl Update {
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error!("commit_update", e);
         }
-        // The old version is garbage now; a crash here leaves it for later.
-        if let Some(old) = &current {
+        let target = self.dir.join(format!("v{number}"));
+        match retry_win_fs(|| layout::complete_manifest(&target)) {
+            Ok(Some(m)) if m.name == self.name && m.blobs.iter().map(String::as_str).eq(blobs.iter().map(|b| b.0)) => {}
+            Ok(_) => {
+                tracing::warn!(number, "game save: version verification failed, preserving history");
+                return NO_ACCESS;
+            }
+            Err(e) => return io_error!("verify_version", e),
+        }
+        if keep_history(&self.name) {
+            if let Err(e) = rotate_history(&self.dir, number) {
+                tracing::warn!(kind = ?e.kind(), "game save: history cleanup deferred");
+            }
+        } else if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
         }
         S_OK
@@ -619,6 +688,36 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
     assert!(dir.join("v09").is_dir());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn slot_history_recovers_truncated_data_and_only_charges_live_bytes() {
+    let fixture = legacy_tests::Fixture::new();
+    let name = "SARC0015";
+    let dir = container_dir(&fixture.0, name);
+    let slot = Container { name: name.into(), dir: dir.clone() };
+    let save = |value: u8| Update {
+        dir: dir.clone(), name: name.into(), display: None,
+        changes: vec![("checkpoint".into(), Some(vec![value; 16]))],
+    }.submit();
+    for i in 1..=6 {
+        assert_eq!(save(i), S_OK);
+    }
+    assert_eq!(used_bytes(&fixture.0), 16);
+    assert_eq!(read(&slot, None).unwrap()[0].1, [6; 16]);
+    assert!(!dir.join("v2").exists());
+    for n in 3..=6 {
+        assert!(dir.join(format!("v{n}/manifest")).is_file());
+    }
+    std::fs::write(dir.join("v6/0"), b"torn").unwrap();
+    assert_eq!(read(&slot, None).unwrap()[0].1, [5; 16]);
+    assert_eq!(save(7), S_OK);
+    assert!(dir.join("v7/manifest").is_file());
+    for n in (5..=7).rev() {
+        std::fs::remove_file(dir.join(format!("v{n}/manifest"))).unwrap();
+    }
+    assert_eq!(read(&slot, None).unwrap()[0].1, [4; 16]);
+    assert!(dir.join("v3/manifest").is_file());
 }
 
 #[cfg(test)]
@@ -1103,9 +1202,30 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
-/// Proves `commit()` (both `remove_dir_all` of stale `v{N}.new` and `rename` of
-/// `v{N}.new` -> `v{N}`) succeeds when another process such as Windows Defender
-/// transiently holds a read handle on a file inside `v{N}.new` for 30 ms.
+#[cfg(all(test, windows))]
+#[test]
+fn slot_update_retries_a_locked_base_manifest_without_duplicating_the_save() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fixture = legacy_tests::Fixture::new();
+    let name = "SARC0015";
+    let dir = container_dir(&fixture.0, name);
+    commit(&dir, 1, name, "", &[("checkpoint", Source::Data(b"old"))]).unwrap();
+    let handle = std::fs::OpenOptions::new().read(true).share_mode(0)
+        .open(dir.join("v1/manifest")).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(handle);
+    });
+    let update = Update { dir: dir.clone(), name: name.into(), display: None,
+        changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
+    assert_eq!(update.submit(), S_OK);
+    release.join().unwrap();
+    assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"old");
+    assert_eq!(std::fs::read(dir.join("v2/0")).unwrap(), b"next");
+    assert!(!dir.join("v3").exists());
+}
+
+/// Exercise both stale staging cleanup and the final rename under a temporary Windows lock.
 #[cfg(all(test, windows))]
 #[test]
 fn commit_retries_past_transient_windows_read_lock() {
@@ -1175,7 +1295,7 @@ fn commit_retries_past_transient_windows_read_lock() {
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
-    let version = current_named(&c.dir, &c.name)
+    let version = retry_win_fs(|| current_named(&c.dir, &c.name))
         .map_err(|e| io_error!("load_read_base", e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
@@ -1183,7 +1303,7 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error!("read_blob", e))?;
+            let data = retry_win_fs(|| std::fs::read(version.blob(i))).map_err(|e| io_error!("read_blob", e))?;
             Ok((name, data))
         })
         .collect()
@@ -1573,15 +1693,34 @@ extern "system" fn submit_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let identity = (&raw const SUBMIT).cast();
+    let start = std::time::Instant::now();
     let Some(snapshot) = get(update).cloned() else {
+        tracing::warn!(hresult = format_args!("0x{:08X}", E_INVALIDARG as u32),
+            elapsed_ms = 0, "game save: invalid update handle");
         return xasync::finished(block, identity, E_INVALIDARG);
     };
     // Cancellation ends the wait, not the accepted commit. A callback
     // entering the FIFO must already be behind this snapshot.
-    SAVES.schedule(
+    let hr = SAVES.schedule(
         || xasync::pending_status(block, identity),
-        move |turn| snapshot.apply(turn),
-    )
+        move |turn| {
+            let queued_ms = start.elapsed().as_millis() as u64;
+            let hr = snapshot.apply(turn);
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            if hr < 0 {
+                tracing::warn!(queued_ms, elapsed_ms, hresult = format_args!("0x{:08X}", hr as u32),
+                    "game save: commit failed");
+            } else {
+                tracing::info!(queued_ms, elapsed_ms, "game save: commit verified");
+            }
+            hr
+        },
+    );
+    if hr < 0 {
+        tracing::warn!(hresult = format_args!("0x{:08X}", hr as u32),
+            elapsed_ms = start.elapsed().as_millis() as u64, "game save: submission refused");
+    }
+    hr
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();

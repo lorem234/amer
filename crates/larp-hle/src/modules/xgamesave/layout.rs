@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 pub(super) const BLOB_COUNT: &str = "blobs";
+pub(super) const BLOB_SIZES: &str = "sizes";
 pub(super) const MANIFEST: &str = "manifest";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
@@ -213,5 +214,13 @@ pub(super) fn complete_manifest(path: &Path) -> std::io::Result<Option<Manifest>
             Err(e) => Err(e),
         }
     })?;
+    // Older versions have no size record. New saves can also recover from
+    // a truncated numbered file even when its manifest is still intact.
+    match read_record(&path.join(BLOB_SIZES)) {
+        Ok(bytes) if bytes.iter().copied().eq(names.blob_sizes.iter().flat_map(|n| n.to_le_bytes())) => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     Ok(complete.then_some(names))
 }
