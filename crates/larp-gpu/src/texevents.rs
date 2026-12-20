@@ -998,6 +998,7 @@ fn read_late(late: &Late, by_drain: bool) {
     {
         let mut state = late.state();
         while by_drain && matches!(*state, Bytes::Reading) {
+            let _phase = crate::stall::doing(crate::stall::Doing::TextureRead, 0);
             state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         if !matches!(*state, Bytes::Waiting) {
@@ -1388,6 +1389,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
                     gone.extend(q.arena.replace(spare));
                 }
                 Short::Wait => {
+                    let _phase = crate::stall::doing(crate::stall::Doing::UploadArena, len as u64);
                     g = ARENA_MADE
                         .wait_timeout(g, std::time::Duration::from_millis(100))
                         .unwrap_or_else(|e| e.into_inner())

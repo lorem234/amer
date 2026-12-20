@@ -63,16 +63,6 @@ const CHUNK: usize = 384;
 // records the rest, then return to the measured steady-state batch size.
 const FIRST_CHUNK: usize = CHUNK / 3;
 
-// Only split at the producer's command boundaries. Completed buffers can
-// contain borrowed pointers and must stay put until CLOSE.
-fn dispatch_limit(urgent: bool, slow: u8) -> usize {
-    if urgent || slow != 0 { CHUNK / 2 } else { CHUNK }
-}
-
-fn yield_due(completed: usize, slow: bool) -> bool {
-    slow || completed.is_multiple_of(WORKER_QUANTUM)
-}
-
 fn chunk() -> usize {
     CHUNK
 }
@@ -99,10 +89,8 @@ static EXTERNAL_WAIT: Timing = Timing::NEW;
 pub(crate) fn translation_report(frames: f64) {
     let mut parts = Vec::new();
     let frames = frames.max(1.0);
-    let mut slow_chunks = 0;
     for (i, lane) in TRANSLATION.iter().enumerate() {
         let x = lane.elapsed.take();
-        slow_chunks += x.slow;
         let calls = lane.calls.swap(0, Relaxed);
         if x.count != 0 || calls != 0 {
             let label = if i == MOST_THREADS { "inline".to_owned() } else { format!("list-{i}") };
@@ -115,11 +103,11 @@ pub(crate) fn translation_report(frames: f64) {
     if !parts.is_empty() || drain.count + submit.count + external.count > 0 {
         tracing::info!("translation profile (commands/chunks/ms_per_frame/max_chunk_ms): {}", parts.join(" "));
         tracing::info!(
-            "translation waits (count/ms_per_frame/max_ms): drain={}/{:.3}/{:.3} submit_sleep={}/{:.3}/{:.3} external_sleep={}/{:.3}/{:.3} submit_timeouts={} chunks_over_2ms={}",
+            "translation waits (count/ms_per_frame/max_ms): drain={}/{:.3}/{:.3} submit_sleep={}/{:.3}/{:.3} external_sleep={}/{:.3}/{:.3} submit_timeouts={}",
             drain.count, drain.ms / frames, drain.max_ms,
             submit.count, submit.ms / frames, submit.max_ms,
             external.count, external.ms / frames, external.max_ms,
-            SUBMIT_TIMEOUTS.swap(0, Relaxed), slow_chunks,
+            SUBMIT_TIMEOUTS.swap(0, Relaxed),
         );
     }
 }
@@ -357,14 +345,11 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
+        self.dispatch_at = CHUNK;
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
         let schedule = {
             let mut inner = held(&recording.inner);
-            let urgent = inner.has_pending() && !recording.required.load(Relaxed)
-                && SUBMITTING.load(Relaxed) != 0;
-            self.dispatch_at = dispatch_limit(urgent, inner.short_dispatches);
-            inner.short_dispatches = inner.short_dispatches.saturating_sub(1);
             inner.chunks.push(words);
             inner.advance(&recording.handed);
             // Transfer ownership but reuse the producer's allocation.
@@ -624,8 +609,6 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
-    // Remaining producer hand-offs to shorten after a slow translation.
-    short_dispatches: u8,
     /// Keep translated chunks in front of pending ones; commands can name
     /// places in their buffers until CLOSE.
     chunks: Vec<Vec<u64>>,
@@ -649,9 +632,7 @@ impl Inner {
             return false;
         }
         let Some(last) = self.chunks.last_mut() else { return false };
-        if last.is_empty() || last.capacity() - last.len() < tail.len()
-            || last.len() + tail.len() > dispatch_limit(false, self.short_dispatches)
-        {
+        if last.is_empty() || last.capacity() - last.len() < tail.len() {
             return false;
         }
         last.append(tail);
@@ -817,15 +798,12 @@ impl Recording {
     /// completion with taking the next chunk under a single `self.inner` lock.
     fn run(self: &Arc<Self>, worker: bool) -> Option<Arc<Self>> {
         let mut completed = 0usize;
-        let mut prev: Option<(Vec<u64>, bool, bool)> = None;
+        let mut prev: Option<(Vec<u64>, bool)> = None;
         let mut back: This = std::ptr::null();
         loop {
             let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
-                if let Some((done_chunk, closed, slow)) = prev.take() {
-                    if slow {
-                        inner.short_dispatches = 8;
-                    }
+                if let Some((done_chunk, closed)) = prev.take() {
                     inner.finish_chunk(done_chunk);
                     inner.advance(&self.translated);
                     let wake = inner.needs_wake(closed, &self.waiters);
@@ -852,7 +830,7 @@ impl Recording {
                     } else {
                         completed += 1;
                         if worker
-                            && yield_due(completed, slow)
+                            && completed.is_multiple_of(WORKER_QUANTUM)
                             && early_priority()
                             && inner.has_pending()
                             && !wake
@@ -898,15 +876,14 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = play_profile::start();
+            let _phase = start.map(|_| crate::stall::doing(crate::stall::Doing::Translating, chunk.len() as u64));
             let (calls, closed) = translate(back, &chunk, &self.abandoned);
-            let slow = start.is_some_and(|t| {
+            if start.is_some() {
                 let lane = &TRANSLATION[SHARD.get()];
-                let ns = t.elapsed().as_nanos() as u64;
-                lane.elapsed.add(ns);
+                lane.elapsed.finish(start);
                 lane.calls.fetch_add(calls, Relaxed);
-                ns >= 2_000_000
-            });
-            prev = Some((chunk, closed, slow));
+            }
+            prev = Some((chunk, closed));
         }
     }
 }
@@ -1096,6 +1073,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     if !pending.is_empty() {
         // Includes the submitter translating claimed work and sleeping.
         let drain = play_profile::start();
+        let _phase = drain.map(|_| crate::stall::doing(crate::stall::Doing::SubmitDrain, pending.len() as u64));
         // Promote every queued recording in this blocking submission to the
         // front of `READY` (preserving batch order) and immediately claim one
         // for this thread if available.
@@ -1239,7 +1217,15 @@ pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>>
         return None;
     }
     let lane = SHARD.get().min(lanes() - 1);
-    Some(LOCKS[i as usize % TABLES][lane].0.read().unwrap_or_else(|e| e.into_inner()))
+    let lock = &LOCKS[i as usize % TABLES][lane].0;
+    Some(match lock.try_read() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _phase = crate::stall::doing(crate::stall::Doing::TableRead, u64::from(i));
+            lock.read().unwrap_or_else(|e| e.into_inner())
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2223,23 +2209,6 @@ mod upload_tests {
 #[cfg(test)]
 mod priority_tests {
     use super::*;
-
-    #[test]
-    fn loren_split_keeps_a_slow_tail_separate_and_checks_for_waiters() {
-        assert_eq!(dispatch_limit(false, 0), CHUNK);
-        assert_eq!(dispatch_limit(true, 0), CHUNK / 2);
-        assert!(yield_due(1, true));
-        assert!(!yield_due(1, false));
-        let mut inner = Inner { scheduled: true, short_dispatches: 1, ..Default::default() };
-        let mut v = Vec::with_capacity(CHUNK);
-        v.resize(CHUNK / 2, 0);
-        inner.chunks.push(v);
-        let mut tail = vec![CLOSE];
-        assert!(!inner.append_tail(&mut tail));
-        assert_eq!(tail, [CLOSE]);
-        inner.short_dispatches = 0;
-        assert!(inner.append_tail(&mut tail));
-    }
 
     #[test]
     fn closing_tail_joins_only_unclaimed_work_without_reallocation() {

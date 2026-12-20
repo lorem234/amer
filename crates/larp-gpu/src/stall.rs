@@ -49,11 +49,17 @@ pub(crate) enum Doing {
     PipelineWait,
     /// Making a pipeline on this thread (a draw or dispatch waits for it).
     PipelineMake,
+    SubmitDrain,
+    Translating,
+    TableRead,
+    MipLock,
+    TextureRead,
+    UploadArena,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; 18] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -66,6 +72,12 @@ impl Doing {
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
+            Doing::SubmitDrain,
+            Doing::Translating,
+            Doing::TableRead,
+            Doing::MipLock,
+            Doing::TextureRead,
+            Doing::UploadArena,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -174,6 +186,12 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
+        Doing::SubmitDrain => at!("translation drain"),
+        Doing::Translating => at!("translation"),
+        Doing::TableRead => at!("global table read lock"),
+        Doing::MipLock => at!("mip state lock"),
+        Doing::TextureRead => at!("late texture read"),
+        Doing::UploadArena => at!("upload arena"),
     })
 }
 
@@ -266,6 +284,33 @@ mod tests {
     }
 }
 
+// Capture a short hitch *while* threads are blocked. Do not acquire
+// renderer locks or query thread names on the sampling path.
+fn sample_render_wait(frame: u64, now: u64) {
+    let slots = &SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)];
+    if !slots.iter().any(|s| matches!(Doing::from(s.what.load(Relaxed)),
+        Doing::SubmitDrain | Doing::Translating | Doing::TableRead | Doing::WideWait |
+        Doing::PipelineWait | Doing::TextureRead | Doing::UploadArena | Doing::MipLock))
+    {
+        return;
+    }
+    let active: Vec<_> = slots.iter().filter_map(|s| {
+        let what = Doing::from(s.what.load(Relaxed));
+        if matches!(what, Doing::Idle | Doing::Nothing) { return None; }
+        Some((s.thread.load(Relaxed), what, now.saturating_sub(s.since.load(Relaxed))))
+    }).collect();
+    tracing::info!(frame, ?active, "render hitch (thread, phase, approximate ms)");
+}
+
+#[test]
+fn loren_wait_slots_decode_nested_phases() {
+    for phase in [Doing::Translating, Doing::SubmitDrain, Doing::MipLock, Doing::TableRead,
+                  Doing::TextureRead, Doing::UploadArena] {
+        assert_eq!(Doing::from(phase as u32), phase);
+    }
+    assert_eq!(Doing::from(u32::MAX), Doing::Nothing);
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -280,6 +325,8 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            let mut sampled = false;
+            let profile = crate::play_profile::enabled();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -287,7 +334,12 @@ pub(crate) fn start() {
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    sampled = false;
                     continue;
+                }
+                if profile && !sampled && frame > 0 && since.elapsed().as_millis() >= 200 {
+                    sample_render_wait(frame, now_ms());
+                    sampled = true;
                 }
                 let s = since.elapsed().as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {

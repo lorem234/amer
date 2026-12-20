@@ -910,6 +910,30 @@ fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
     job
 }
 
+// Keep shared workers FIFO. A rendering caller helps only its own batch:
+// taking unrelated work here could hold a submission even after its last
+// refresh finished. Missing from the queue means all its jobs were claimed,
+// not that they finished. The caller still joins through the condition.
+fn batch_job(batches: &mut Vec<WideBatch>, id: u64) -> Option<Job> {
+    let index = batches.iter().position(|batch| batch.id == id)?;
+    let job = batches[index].jobs.pop_front();
+    if batches[index].jobs.is_empty() {
+        batches.remove(index);
+    }
+    job
+}
+
+#[test]
+fn loren_wide_caller_does_not_drain_other_batches() {
+    let batch = |id| WideBatch { id, jobs: [Box::new(|| {}) as Job].into() };
+    let mut queue = vec![batch(2), batch(3), batch(5)];
+    assert!(batch_job(&mut queue, 3).is_some());
+    assert!(batch_job(&mut queue, 3).is_none());
+    assert_eq!(queue.iter().map(|b| b.id).collect::<Vec<_>>(), [2, 5]);
+    assert!(next_job(&mut queue).is_some());
+    assert_eq!(queue[0].id, 5);
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -981,13 +1005,7 @@ fn wide(jobs: Vec<Job>) {
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            // Whatever is at the head of the line.
-            let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
-            let job = next_job(&mut queue);
-            if foreign && job.is_some() {
-                WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
-            }
-            job
+            batch_job(&mut queue, id)
         };
         match job {
             Some(job) => {

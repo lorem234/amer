@@ -57,6 +57,8 @@ mod off {
             Stamp(std::time::Instant::now())
         }
 
+        pub(crate) fn instant(self) -> std::time::Instant { self.0 }
+
         pub(crate) fn age_ms(self) -> u128 {
             self.0.elapsed().as_millis()
         }
@@ -104,6 +106,8 @@ mod on {
         pub(crate) fn now() -> Stamp {
             Stamp(Instant::now())
         }
+
+        pub(crate) fn instant(self) -> std::time::Instant { self.0 }
 
         pub(crate) fn age_ms(self) -> u128 {
             self.0.elapsed().as_millis()

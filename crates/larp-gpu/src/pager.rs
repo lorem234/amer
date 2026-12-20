@@ -1578,25 +1578,22 @@ const ELASTIC_SHRINK_EVERY: u64 = 15;
 /// bounds, the pool's use `used`, refusals for the budget this frame,
 /// `calm` frames without any, and the card's use against its target.
 fn elastic_next(budget: u64, base: u64, most: u64, used: u64, refused: u64, calm: u64, card: u64, target: u64) -> u64 {
-    // For a small automatic pool, reserve a step before a new batch hits
-    // the ceiling. Only do this near exhaustion, with extra card headroom.
-    // One opportunity per 30 quiet frames limits speculative growth.
-    let spare = budget.saturating_sub(used);
-    let anticipate = base <= 4 << 30 && spare < ELASTIC_STEP
-        && (1..ELASTIC_CALM).contains(&calm) && calm.is_multiple_of(30)
-        && card.saturating_add(3 * ELASTIC_STEP) <= target;
-    if (refused > 0 || anticipate) && card.saturating_add(ELASTIC_STEP) <= target && budget < most {
+    // On small cards, grow only in response to a real refusal. Keep an
+    // extra step free for the next upload rather than filling the margin.
+    let small = base <= 4 << 30;
+    let room = if small { 2 * ELASTIC_STEP } else { ELASTIC_STEP };
+    if refused > 0 && card.saturating_add(room) <= target && budget < most {
         return (budget + ELASTIC_STEP).min(most);
     }
     // Do not take the room back on the first quiet frame after a refusal
     // while the card is just inside its 128 MiB safety margin.
     let pressure = card > target && (calm >= 90 || card.saturating_sub(target) >= 128 << 20);
-    // Avoid immediately giving the reserve back at the next quiet tick.
-    // A real card overrun still takes precedence.
-    let idle = calm >= ELASTIC_CALM && (base > 4 << 30 || spare >= 2 * ELASTIC_STEP);
-    if budget > base && refused == 0 && (idle || pressure) {
+    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || pressure) {
         // Never under the pool's use, rounded up to a step.
-        let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
+        // A single quiet tick used to shrink right up to live use.
+        // Leave one step for incoming requests unless VRAM is in danger.
+        let cushion = if small && card < target.saturating_add(128 << 20) { ELASTIC_STEP } else { 0 };
+        let floor = base.max((used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP).saturating_add(cushion));
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
     }
     budget
@@ -1908,19 +1905,17 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn loren_reserve_anticipates_a_full_pool_without_sawtooth() {
+    fn loren_stream_budget_preserves_an_arrival_window_but_yields_under_pressure() {
         let base = 3072 << 20;
-        let cap = base + ELASTIC_STEP;
-        let target = 5000 << 20;
-        let next = |budget, used, calm, room| {
-            elastic_next(budget, base, cap, used, 0, calm, target - room, target)
-        };
-        assert_eq!(next(base, base, 29, 4 * ELASTIC_STEP), base);
-        assert_eq!(next(base, base, ELASTIC_CALM, 4 * ELASTIC_STEP), base);
-        assert_eq!(next(base, base, 30, ELASTIC_STEP), base);
-        assert_eq!(next(base, base, 30, 4 * ELASTIC_STEP), cap);
-        assert_eq!(next(cap, base, ELASTIC_CALM + 1, 4 * ELASTIC_STEP), cap);
-        assert_eq!(next(cap, base - ELASTIC_STEP, ELASTIC_CALM, 4 * ELASTIC_STEP), base);
+        let target = 5024 << 20;
+        let step = ELASTIC_STEP;
+        let next = |budget, used, refused, card| elastic_next(
+            budget, base, base + 8 * step, used, refused, ELASTIC_CALM, card, target);
+        assert_eq!(next(base, base, 1, target - step), base);
+        assert_eq!(next(base, base, 1, target - 2 * step), base + step);
+        assert_eq!(next(base + step, base, 0, target), base + step);
+        assert_eq!(next(base + step, base, 0, target + (128 << 20)), base);
+        assert_eq!(next(base + step, base + 1, 0, target + (128 << 20)), base + step);
     }
 
     #[test]
