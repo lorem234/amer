@@ -65,5 +65,11 @@ try {
     Get-FileHash -LiteralPath "$out/bin/larp-loren.exe" | Format-List
 } finally {
     Pop-Location
-    foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
+    foreach ($key in $saved.Keys) {
+        if ($null -eq $saved[$key]) {
+            Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($key, $saved[$key])
+        }
+    }
 }
