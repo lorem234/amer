@@ -886,6 +886,26 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     OWNED.touches_taken(at, len)
 }
 
+/// Add only the intersections with live GPU buffers. A loose window
+/// may predate several registrations and extend beyond both ends.
+/// Keep the usual disjoint case allocation-free and lock-free.
+pub(crate) fn exclude_taken(from: usize, to: usize, skip: &mut Vec<(usize, usize)>) {
+    if from >= to { return; }
+    if let Some(snap) = OWNED.fast.snapshot() {
+        if snap.taken_count == 0 || to <= snap.taken_min || from >= snap.taken_max {
+            return;
+        }
+        if snap.taken_count == 1 {
+            skip.push((snap.taken_min.max(from), snap.taken_max.min(to)));
+            return;
+        }
+    }
+    let owned = owned_map();
+    skip.extend(meeting(&owned.map, from, to)
+        .filter(|r| r.2 == Owner::Taken)
+        .map(|(a, b, _)| (a.max(from), b.min(to))));
+}
+
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {

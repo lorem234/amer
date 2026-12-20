@@ -178,7 +178,7 @@ extern "system" fn create_status_array(
         iid = iid_text(iid),
         "dstorage: status array"
     );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    let entries = (0..capacity).map(|_| StatusSlot::new()).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
         StatusArray { entries },
@@ -223,8 +223,7 @@ extern "system" fn create_queue(
     let mut lanes = scheduler.lock();
     let id = lanes.next_id;
     lanes.next_id += 1;
-    let mut lane = Lane::new(desc.priority, desc.capacity);
-    lane.animation = animation_name(name.as_bytes());
+    let lane = Lane::new(desc.priority, desc.capacity);
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
@@ -422,7 +421,34 @@ static FILE_VTABLE: Methods<8> = Methods([
 // Status arrays.
 
 struct StatusArray {
-    entries: Box<[AtomicI32]>,
+    entries: Box<[StatusSlot]>,
+}
+
+// The game polls completion even when the request has no filename.
+// A poll is a scheduling hint only. The result and its release/acquire
+// ordering stay independent, including on error and index reuse.
+struct StatusSlot {
+    result: AtomicI32,
+    polled: AtomicBool,
+}
+
+impl StatusSlot {
+    fn new() -> Self {
+        Self { result: AtomicI32::new(S_OK), polled: AtomicBool::new(false) }
+    }
+
+    fn arm(&self) {
+        self.polled.store(false, Ordering::Relaxed);
+        self.result.store(E_PENDING, Ordering::Release);
+    }
+
+    fn poll(&self) -> HRESULT {
+        let result = self.result.load(Ordering::Acquire);
+        if result == E_PENDING && !self.polled.load(Ordering::Relaxed) {
+            self.polled.store(true, Ordering::Relaxed);
+        }
+        result
+    }
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -434,7 +460,7 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     let entries = &unsafe { &*this }.state.entries;
     entries
         .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+        .map_or(E_INVALIDARG, StatusSlot::poll)
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -517,7 +543,6 @@ struct Lanes {
 /// A queue's requests in the scheduler.
 struct Lane {
     class: usize,
-    animation: bool,
     capacity: usize,
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
@@ -543,6 +568,7 @@ unsafe impl Send for Lane {}
 /// A read a worker runs.
 struct Job {
     kind: StreamKind,
+    polled_title: bool,
     lane: u64,
     seq: u64,
     request: Request,
@@ -708,7 +734,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         };
         drop(lanes);
         if index < 2 {
-            let wanted = job.kind == StreamKind::Animation || normal_priority(index, normal, job.queued.age_ms());
+            let wanted = normal_priority(index, normal, job.queued.age_ms());
             if wanted != normal && set_storage_priority(wanted) {
                 normal = wanted;
             }
@@ -718,7 +744,11 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         }
         stats::started(job.queued);
         if profile {
-            job.kind.wait().finish(Some(job.queued.instant()));
+            let start = Some(job.queued.instant());
+            job.kind.wait().finish(start);
+            if job.polled_title {
+                larp_gpu::play_profile::POLLED_TITLE.finish(start);
+            }
         }
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
@@ -828,29 +858,32 @@ impl Lanes {
             }
             bypass_id
         };
-        // Let clips, delayed gameplay reads and short status tails pass
-        // bulk work. Never reorder reads within a lane, extend a staging
-        // bypass, or advance more than one in four starts.
-        // Status sequence distance is a conservative bound on remaining reads.
+        // Restore short-tail scheduling. An old read in a bulk batch
+        // cannot buy priority on its age alone. Only compare lane heads
+        // and leave at least three weighted starts after each bypass.
         let id = if self.weighted_due == 0 && self.blocked.is_none()
             && id == winner_id && self.lanes.len() > 1
         {
             let class = self.lanes.get(&id)?.class;
             let finish = self.lanes.iter().filter_map(|(&lane_id, lane)| {
-                let (seq, req, queued, _, kind) = lane.reads.front()?;
-                if lane.class < class || !fits(staging_bytes(req)) {
+                let (seq, req, _, _, kind) = lane.reads.front()?;
+                let (marker, status) = lane.statuses.front()?;
+                if lane.class < class || *seq >= *marker || req.source_size > 256 << 10
+                    || !fits(staging_bytes(req))
+                {
                     return None;
                 }
-                let left = lane.statuses.front().and_then(|(end, _)| end.checked_sub(*seq))
-                    .unwrap_or(u64::MAX);
-                let bytes = req.source_size.max(req.destination_size);
-                // Respect title priority. Within a class favor named clips,
-                // then overdue non-texture reads, then short status tails.
-                let rank = match kind {
-                    StreamKind::Animation if bytes <= 1 << 20 => 0,
-                    StreamKind::Title if bytes <= 256 << 10 && queued.age_ms() >= 33 => 1,
-                    _ if (1..=4).contains(&left) && bytes <= 256 << 10 => 2,
-                    _ => return None,
+                // Sequence numbers are global. Count only this lane's
+                // remaining reads up to its first outstanding marker.
+                let left = lane.reads.iter().take(5).take_while(|r| r.0 < *marker).count();
+                if left > 4 { return None; }
+                // A small non-texture group the title is already polling
+                // can gate an interaction (including a clip). No name or
+                // particular asset type is assumed.
+                let rank = match (status.entry().polled.load(Ordering::Relaxed), kind) {
+                    (true, StreamKind::Title) if req.destination_size <= 1 << 20 => 0,
+                    (true, _) => 1,
+                    _ => 2,
                 };
                 Some(((std::cmp::Reverse(lane.class), rank, left, *seq), lane_id))
             }).min_by_key(|&(rank, _)| rank);
@@ -868,8 +901,11 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into, kind) = lane.reads.pop_front()?;
-        if expedited && kind == StreamKind::Animation && larp_gpu::play_profile::enabled() {
-            larp_gpu::play_profile::ANIM_STARTS.fetch_add(1, Ordering::Relaxed);
+        let polled_title = kind == StreamKind::Title && lane.statuses.front().is_some_and(|(end, st)| {
+            seq < *end && st.entry().polled.load(Ordering::Relaxed)
+        });
+        if expedited && polled_title && larp_gpu::play_profile::enabled() {
+            larp_gpu::play_profile::POLLED_STARTS.fetch_add(1, Ordering::Relaxed);
         }
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
@@ -884,6 +920,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         lane.clock += size;
         Some(Job {
+            polled_title,
             kind,
             lane: id,
             seq,
@@ -935,10 +972,7 @@ impl Lanes {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into, mut kind) => {
-                    if lane.animation && kind == StreamKind::Title {
-                        kind = StreamKind::Animation;
-                    }
+                Command::Read(request, into, kind) => {
                     lane.reads.push_back((seq, request, now, into, kind));
                 }
                 Command::Status(mut status) => {
@@ -955,7 +989,6 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            animation: false,
             class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
@@ -987,9 +1020,12 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            let slot = status.entry();
+            let polled = slot.polled.load(Ordering::Relaxed);
+            slot.result.store(first.unwrap_or(S_OK), Ordering::Release);
+            if polled && larp_gpu::play_profile::enabled() {
+                larp_gpu::play_profile::POLLED_STATUS.finish(Some(status.submitted.instant()));
+            }
             stats::status_written(status.submitted);
         }
     }
@@ -1144,7 +1180,7 @@ impl Drop for Status {
 }
 
 impl Status {
-    fn entry(&self) -> &AtomicI32 {
+    fn entry(&self) -> &StatusSlot {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
@@ -1158,15 +1194,8 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    // Classify optional title labels once while enqueuing, outside the
-    // scheduler lock. Never retain the label for classification or log it.
     let kind = if matches!(into, Some(Destination::Buffer(_))) || request.options & BCPACK != 0 {
         StreamKind::Texture
-    } else if !request.name.is_null()
-        // SAFETY: as for text(), the title supplies a NUL-terminated request name.
-        && animation_name(unsafe { CStr::from_ptr(request.name) }.to_bytes())
-    {
-        StreamKind::Animation
     } else {
         StreamKind::Title
     };
@@ -1182,7 +1211,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
-    entry.store(E_PENDING, Ordering::Release);
+    entry.arm();
     add_ref_instance(array);
     queue(
         this,
@@ -1283,13 +1312,6 @@ extern "system" fn submit(this: QueueRef) {
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
     close_lane(unsafe { &*this }.state.id);
-}
-
-fn animation_name(name: &[u8]) -> bool {
-    name.split(|c| !c.is_ascii_alphanumeric()).any(|token| {
-        [b"anim".as_slice(), b"anims", b"animation", b"animations", b"animdict", b"ycd"]
-            .iter().any(|word| token.eq_ignore_ascii_case(word))
-    })
 }
 
 fn basename(path: &str) -> &str {
@@ -2072,7 +2094,7 @@ mod queue_tests {
 
     fn test_status(array: Array, index: u32) -> Command {
         add_ref_instance(array);
-        unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
+        unsafe { &*array }.state.entries[index as usize].arm();
         Command::Status(Status { array, index, submitted: Stamp::now() })
     }
 
@@ -2168,67 +2190,82 @@ mod queue_tests {
     }
 
     #[test]
-    fn loren_animation_labels_are_specific_and_case_insensitive() {
-        for label in ["ped/enter.YCD", "anim@bed", "Animations", "vehicle_animdict"] {
-            assert!(animation_name(label.as_bytes()));
-        }
-        for label in ["", "animal", "ANIMATED_TEXTURE", "ped/foo.ytd"] {
-            assert!(!animation_name(label.as_bytes()));
-        }
-    }
-
-    #[test]
-    fn loren_aging_helps_unnamed_gameplay_without_promoting_bulk_reads() {
+    fn loren_polled_title_tail_wins_without_names_and_reuse_clears_hint() {
+        let array = status_array_for_test(2);
         let mut lanes = test_lanes(16 << 20);
-        for id in 1..=3 {
-            let mut lane = Lane::new(0, 8);
+        for id in 1..=2 {
+            let mut lane = Lane::new(0, 16);
             lane.clock = id << 20;
-            let (kind, bytes) = match id {
-                1 => (StreamKind::Texture, 128),
-                2 => (StreamKind::Title, 512 << 10),
-                _ => (StreamKind::Title, 128),
-            };
-            lane.unsubmitted.push(Command::Read(test_req(bytes, 0), None, kind));
+            let kind = if id == 1 { StreamKind::Texture } else { StreamKind::Title };
+            lane.unsubmitted.push(Command::Read(test_req(128, 0), None, kind));
+            lane.unsubmitted.push(test_status(array, (id - 1) as u32));
             lanes.lanes.insert(id, lane);
             lanes.submit(id);
         }
-        std::thread::sleep(std::time::Duration::from_millis(35));
-        for expected in [3, 1, 2] {
-            let job = lanes.start().unwrap();
-            assert_eq!(job.lane, expected);
-            lanes.finish(&job, Ok(()));
-        }
-    }
-
-    #[test]
-    fn loren_clip_cannot_jump_its_lane_or_starve_texture_reads() {
-        let mut lanes = test_lanes(16 << 20);
-        lanes.lanes.insert(1, Lane::new(0, 16));
-        lanes.lanes.insert(2, Lane::new(0, 16));
-        let read = |kind| Command::Read(test_req(128, 0), None, kind);
-        let bulk = lanes.lanes.get_mut(&1).unwrap();
-        for _ in 0..6 { bulk.unsubmitted.push(read(StreamKind::Texture)); }
-        lanes.submit(1);
-        let clip = lanes.lanes.get_mut(&2).unwrap();
-        clip.clock = 1 << 20;
-        clip.unsubmitted.push(read(StreamKind::Texture));
-        for _ in 0..2 { clip.unsubmitted.push(read(StreamKind::Animation)); }
-        lanes.submit(2);
+        assert!(!is_complete(array, 0));
+        assert!(!is_complete(array, 1));
+        let job = lanes.start().unwrap();
+        assert_eq!(job.lane, 2);
+        assert!(job.polled_title);
+        assert!(!is_complete(array, 1));
+        lanes.finish(&job, Err(E_INVALIDARG));
+        assert_eq!(status_result(array, 1), E_INVALIDARG);
+        let reused = test_status(array, 1);
+        let Command::Status(ref st) = reused else { unreachable!() };
+        assert!(!st.entry().polled.load(Ordering::Relaxed));
+        drop(reused);
         let job = lanes.start().unwrap();
         assert_eq!(job.lane, 1);
         lanes.finish(&job, Ok(()));
-        lanes.lanes.get_mut(&1).unwrap().clock = 2 << 20;
-        let job = lanes.start().unwrap();
-        assert_eq!(job.kind, StreamKind::Texture);
-        assert_eq!(job.lane, 2);
-        lanes.finish(&job, Ok(()));
-        lanes.lanes.get_mut(&1).unwrap().clock = 0;
-        for expected in [2, 1, 1, 1, 2] {
+        assert!(is_complete(array, 0));
+        release(array);
+    }
+
+    #[test]
+    fn loren_dependency_stops_at_its_marker_even_if_later_reads_start() {
+        let array = status_array_for_test(1);
+        let mut lanes = test_lanes(16 << 20);
+        let mut lane = Lane::new(0, 16);
+        lane.unsubmitted.push(Command::Read(test_req(64, 0), None, StreamKind::Title));
+        lane.unsubmitted.push(test_status(array, 0));
+        lane.unsubmitted.push(Command::Read(test_req(64, 0), None, StreamKind::Title));
+        lanes.lanes.insert(1, lane);
+        lanes.submit(1);
+        assert!(!is_complete(array, 0));
+        let before = lanes.start().unwrap();
+        let after = lanes.start().unwrap();
+        assert!(before.polled_title);
+        assert!(!after.polled_title);
+        lanes.finish(&after, Ok(()));
+        assert!(!is_complete(array, 0));
+        lanes.finish(&before, Ok(()));
+        assert!(is_complete(array, 0));
+        release(array);
+    }
+
+    #[test]
+    fn loren_poll_does_not_promote_long_batches() {
+        let array = status_array_for_test(1);
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 16));
+        lanes.lanes.insert(2, Lane::new(0, 16));
+        for _ in 0..5 { push_read(&mut lanes, 2, 128); }
+        let slow = lanes.lanes.get_mut(&2).unwrap();
+        slow.clock = 1 << 20;
+        slow.unsubmitted.push(test_status(array, 0));
+        lanes.submit(2);
+        push_read(&mut lanes, 1, 256);
+        assert!(!is_complete(array, 0));
+        let first = lanes.start().unwrap();
+        assert_eq!(first.lane, 1);
+        lanes.finish(&first, Ok(()));
+        for _ in 0..5 {
             let job = lanes.start().unwrap();
-            assert_eq!(job.lane, expected);
+            assert!(job.polled_title);
             lanes.finish(&job, Ok(()));
         }
-        assert_eq!(lanes.staged, 0);
+        assert!(is_complete(array, 0));
+        release(array);
     }
 
     #[test]

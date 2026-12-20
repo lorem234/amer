@@ -76,10 +76,11 @@ const MOST_THREADS: usize = 32;
 struct Translation {
     elapsed: Timing,
     calls: AtomicU64,
+    grouped: AtomicU64,
 }
 
 static TRANSLATION: [Translation; SHARDS] = [const {
-    Translation { elapsed: Timing::NEW, calls: AtomicU64::new(0) }
+    Translation { elapsed: Timing::NEW, calls: AtomicU64::new(0), grouped: AtomicU64::new(0) }
 }; SHARDS];
 static DRAIN: Timing = Timing::NEW;
 static SUBMIT_WAIT: Timing = Timing::NEW;
@@ -89,9 +90,11 @@ static EXTERNAL_WAIT: Timing = Timing::NEW;
 pub(crate) fn translation_report(frames: f64) {
     let mut parts = Vec::new();
     let frames = frames.max(1.0);
+    let mut grouped = 0;
     for (i, lane) in TRANSLATION.iter().enumerate() {
         let x = lane.elapsed.take();
         let calls = lane.calls.swap(0, Relaxed);
+        grouped += lane.grouped.swap(0, Relaxed);
         if x.count != 0 || calls != 0 {
             let label = if i == MOST_THREADS { "inline".to_owned() } else { format!("list-{i}") };
             parts.push(format!("{label}={calls}/{}/{:.2}/{:.2}", x.count, x.ms / frames, x.max_ms));
@@ -101,7 +104,7 @@ pub(crate) fn translation_report(frames: f64) {
     let submit = SUBMIT_WAIT.take();
     let external = EXTERNAL_WAIT.take();
     if !parts.is_empty() || drain.count + submit.count + external.count > 0 {
-        tracing::info!("translation profile (commands/chunks/ms_per_frame/max_chunk_ms): {}", parts.join(" "));
+        tracing::info!(state_locks_saved = grouped, "translation profile (commands/chunks/ms_per_frame/max_chunk_ms): {}", parts.join(" "));
         tracing::info!(
             "translation waits (count/ms_per_frame/max_ms): drain={}/{:.3}/{:.3} submit_sleep={}/{:.3}/{:.3} external_sleep={}/{:.3}/{:.3} submit_timeouts={}",
             drain.count, drain.ms / frames, drain.max_ms,
@@ -302,6 +305,7 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
+        crate::pipeline::hint_binding(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -877,11 +881,14 @@ impl Recording {
             // (A global table is read under [`reading`], at each draw.)
             let start = play_profile::start();
             let _phase = start.map(|_| crate::stall::doing(crate::stall::Doing::Translating, chunk.len() as u64));
-            let (calls, closed) = translate(back, &chunk, &self.abandoned);
+            let (calls, closed, grouped) = translate(back, &chunk, &self.abandoned);
             if start.is_some() {
                 let lane = &TRANSLATION[SHARD.get()];
                 lane.elapsed.finish(start);
                 lane.calls.fetch_add(calls, Relaxed);
+                if grouped != 0 {
+                    lane.grouped.fetch_add(grouped, Relaxed);
+                }
             }
             prev = Some((chunk, closed));
         }
@@ -1311,7 +1318,7 @@ plain! {
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
     GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
-    SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
+    SET_PIPELINE record_pipeline = super::set_pipeline, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
@@ -1333,6 +1340,14 @@ plain! {
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64, flags: u32);
     SYNC_CACHE sync_cache = super::sync_cache, (flags: u32, control: u32, address: u64, size: u64);
     SYNC_WAIT sync_wait = super::sync_wait, (flags: u32, control: u32, address: u64, size: u64);
+}
+
+extern "system" fn set_pipeline(this: This, pipeline: This) {
+    let f = front(this);
+    if !f.closed && f.recording.is_some() {
+        crate::pipeline::hint_binding(pipeline);
+        record_pipeline(this, pipeline);
+    }
 }
 
 const fn after(n: u64) -> u64 {
@@ -1724,13 +1739,96 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
     })
 }
 
-/// Makes the calls of a stream on `list`: how many, and whether the last
-/// one closed it. A recording let go of passes its calls over (all but
+// Apply consecutive root bindings under one state lock. Each setter
+// still runs in order, including table-fill identity and partial writes.
+// Never cross a draw, barrier, reset, upload or abandonment check.
+#[inline]
+fn binding(op: u64) -> bool {
+    matches!(op, TABLE | ROOT_VIEW | COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS)
+        || op == Plain::COMPUTE_CONSTANT as u64 || op == Plain::GRAPHICS_CONSTANT as u64
+        || op == Plain::COMPUTE_VIEW as u64 || op == Plain::GRAPHICS_VIEW as u64
+}
+
+#[inline]
+fn packed_constants(w: &[u64]) -> &[u32] {
+    let count = w[1] as usize;
+    assert!(count <= w[2..].len() * 2);
+    // SAFETY: constants() stores count u32s at word 2, padded to
+    // whole u64s. Both the alignment and the length suffice.
+    unsafe { std::slice::from_raw_parts(w[2..].as_ptr().cast::<u32>(), count) }
+}
+
+#[inline]
+fn bind(s: &mut crate::draw::State, op: u64, w: &[u64]) {
+    match op {
+        TABLE => s.set_table_noted(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], (w[0] & 2 != 0).then_some(w[2])),
+        ROOT_VIEW => s.set_view(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], w[2]),
+        COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => {
+            s.set_constants(op == COMPUTE_CONSTANTS, w[0] as u32, packed_constants(w), (w[0] >> 32) as u32);
+        }
+        _ if op == Plain::COMPUTE_CONSTANT as u64 || op == Plain::GRAPHICS_CONSTANT as u64 => {
+            s.set_constants(op == Plain::COMPUTE_CONSTANT as u64, w[0] as u32, &[w[1] as u32], w[2] as u32);
+        }
+        _ => {
+            let compute = op == Plain::COMPUTE_VIEW as u64;
+            #[cfg(feature = "diagnostics")]
+            crate::writers::view(compute, w[0] as u32, w[1], false);
+            s.set_view(compute, w[0] as u32, w[1], 0);
+        }
+    }
+}
+
+#[inline]
+fn binding_tail<'a>(
+    words: &mut std::iter::Peekable<impl Iterator<Item = (u64, &'a [u64])>>,
+    calls: u64,
+    mut apply: impl FnMut(u64, &[u64]),
+) -> u64 {
+    let mut extra = 0;
+    while (calls + extra) % 64 != 63 {
+        let Some((op, w)) = words.next_if(|&(op, _)| binding(op)) else { break };
+        apply(op, w);
+        extra += 1;
+    }
+    extra
+}
+
+#[test]
+fn loren_constant_bindings_ignore_padding_and_accept_empty_updates() {
+    let data = [0x300000001, 3, 0x200000001, 0xffffffff00000003];
+    assert_eq!(packed_constants(&data), [1, 2, 3]);
+    assert!(packed_constants(&[1, 0]).is_empty());
+}
+
+#[test]
+fn loren_bindings_preserve_order_and_stop_at_draw_or_abandon_check() {
+    let draw = Plain::DRAW as u64;
+    let scalar = Plain::COMPUTE_CONSTANT as u64;
+    let ops = [TABLE, ROOT_VIEW, scalar, draw, COMPUTE_CONSTANTS, CLOSE];
+    let mut words = commands(&ops).peekable();
+    let mut seen = Vec::new();
+    assert_eq!(binding_tail(&mut words, 61, |op, _| seen.push(op)), 2);
+    assert_eq!(seen, [TABLE, ROOT_VIEW]);
+    assert_eq!(binding_tail(&mut words, 64, |op, _| seen.push(op)), 1);
+    assert_eq!(seen, [TABLE, ROOT_VIEW, scalar]);
+    assert_eq!(words.next().unwrap().0, draw);
+    assert_eq!(binding_tail(&mut words, 66, |op, _| seen.push(op)), 1);
+    assert_eq!(words.next().unwrap().0, CLOSE);
+    for op in [Plain::SET_PIPELINE as u64, RESET, BARRIER, UPLOAD, COPY_TEXTURE, Plain::DISPATCH as u64] {
+        assert!(!binding(op));
+    }
+}
+
+/// Makes the calls of a stream on `list`: how many, whether the last
+/// one closed it and how many state locks were saved. A recording
+/// let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
-fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool, u64) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
-    for (op, w) in commands(stream) {
+    let mut words = commands(stream).peekable();
+    let mut grouped = 0;
+    while let Some((op, w)) = words.next() {
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
@@ -1747,6 +1845,15 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             continue;
         }
         if skip && op != CLOSE && op != RESET {
+            continue;
+        }
+        if binding(op) {
+            with_state(list, |_, s| {
+                bind(s, op, w);
+                let extra = binding_tail(&mut words, calls, |op, w| bind(s, op, w));
+                grouped += extra;
+                calls += extra;
+            });
             continue;
         }
         if run_plain(op, list, w) {
@@ -1787,22 +1894,6 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
             HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            TABLE => {
-                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
-                let (handle, layout) = (w[1], noted.then_some(w[2]));
-                with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
-            }
-            ROOT_VIEW => {
-                let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
-                let (address, size) = (w[1], w[2]);
-                with_state(list, |_, s| s.set_view(compute, slot, address, size));
-            }
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
             VERTEX_BUFFERS => {
                 let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
@@ -1849,7 +1940,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             _ => {}
         }
     }
-    (calls, closed)
+    (calls, closed, grouped)
 }
 
 /// The table of a list whose calls are written down: that of the others

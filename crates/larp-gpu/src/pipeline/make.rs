@@ -1421,6 +1421,36 @@ fn mark_prewarm(p: &Pending, counter: &AtomicU64, limit: u64) {
     }
 }
 
+// A disk-warmed graphics pipeline released by the catalog can still
+// require a slow driver call. Hints only use existing workers, never
+// claim a draw or cause first-use pipeline creation on the recording thread.
+static BIND_MARKED: AtomicU64 = AtomicU64::new(0);
+const BIND_LIMIT: u64 = 128;
+
+fn released_for_binding(p: &Pending) -> bool {
+    p.warmed.load(Ordering::Relaxed)
+        && !p.world.load(Ordering::Relaxed)
+        && p.made.get().is_none()
+        && p.asked.load(Ordering::Relaxed) == u64::MAX
+        && !p.computes() && !p.shaders.is_empty()
+}
+
+pub(super) fn hint_binding(p: &Arc<Pending>) {
+    if !released_for_binding(p) || !PHASES_DONE.load(Ordering::Relaxed)
+        || !keep_world_load() || WORKERS.load(Ordering::Relaxed) == 0
+        || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) || super::skipped_shader(&p.shaders).is_some()
+    {
+        return;
+    }
+    mark_prewarm(p, &BIND_MARKED, BIND_LIMIT);
+    if p.world.load(Ordering::Relaxed) {
+        start(p, QUEUED);
+        if crate::play_profile::enabled() {
+            crate::play_profile::BIND_HINTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Bounded in-play prewarm budget for graphics pipelines streamed in as the
 /// player enters new districts (`PHASES_DONE == true`): materializes them on
 /// background E-core workers ahead of first draw instead of stalling the
@@ -2730,6 +2760,26 @@ mod tests {
         mark_prewarm(&extra, &count, WORLD_LOAD_MAX);
         assert!(!extra.world.load(Ordering::Relaxed));
         assert!(!kept_under_commit_guard(true, true));
+    }
+
+    #[test]
+    fn loren_released_binding_can_start_early_but_draw_still_owns_first_ask() {
+        let p = pending("pixel", "disk-cached");
+        assert!(!released_for_binding(&p));
+        assert!(p.release_if_unasked(false));
+        assert!(released_for_binding(&p));
+        let count = AtomicU64::new(0);
+        mark_prewarm(&p, &count, 1);
+        assert!(!released_for_binding(&p));
+        assert!(!p.release_if_unasked(false));
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+        let mut q = Queue::new();
+        assert_eq!(q.push(&p, QUEUED), Some(true));
+        assert_eq!(q.push(&p, REQUESTED), Some(false));
+        assert_eq!(drained(&mut q), ["disk-cached"]);
+        let compute = pending("compute", "ignored");
+        compute.warmed.store(true, Ordering::Relaxed);
+        assert!(!released_for_binding(&compute));
     }
 
     #[test]

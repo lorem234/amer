@@ -78,7 +78,6 @@ pub static STAGING_BLOCKED: AtomicU64 = AtomicU64::new(0);
 pub static NORMAL_READS: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamKind {
-    Animation,
     Title,
     Texture,
 }
@@ -86,17 +85,19 @@ pub enum StreamKind {
 impl StreamKind {
     pub fn wait(self) -> &'static Timing {
         match self {
-            Self::Animation => &ANIM_QUEUE,
             Self::Title => &TITLE_QUEUE,
             Self::Texture => &TEXTURE_QUEUE,
         }
     }
 }
 
-static ANIM_QUEUE: Timing = Timing::NEW;
+pub static POLLED_TITLE: Timing = Timing::NEW;
+pub static POLLED_STATUS: Timing = Timing::NEW;
 static TITLE_QUEUE: Timing = Timing::NEW;
 static TEXTURE_QUEUE: Timing = Timing::NEW;
-pub static ANIM_STARTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PROTECTED_RANGES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static BIND_HINTS: AtomicU64 = AtomicU64::new(0);
+pub static POLLED_STARTS: AtomicU64 = AtomicU64::new(0);
 pub static SHORT_STARTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static RETAINED_MIPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MAPPED_RETRIES: AtomicU64 = AtomicU64::new(0);
@@ -113,7 +114,8 @@ pub(crate) fn report() {
         ("pager_lock", &PAGER_LOCK), ("backoff", &BACKOFF), ("discard_wait", &DISCARD),
         ("queue_full", &QUEUE_FULL), ("queued", &QUEUED), ("read", &READ), ("status", &STATUS),
         ("mip_landing", &LANDING),
-        ("animation_queue", &ANIM_QUEUE), ("title_queue", &TITLE_QUEUE), ("texture_queue", &TEXTURE_QUEUE),
+        ("polled_title_queue", &POLLED_TITLE), ("polled_status", &POLLED_STATUS),
+        ("title_queue", &TITLE_QUEUE), ("texture_queue", &TEXTURE_QUEUE),
     ] {
         let x = timing.take();
         if x.count != 0 || x.ms > 0.0 {
@@ -124,7 +126,9 @@ pub(crate) fn report() {
         budget_refused = BUDGET_REFUSED.swap(0, Relaxed), arena_refused = ROOM_REFUSED.swap(0, Relaxed),
         multi_maps_rescued = MAPS_RESCUED.swap(0, Relaxed), idle_card_bytes_released = IDLE_CARD_BYTES.swap(0, Relaxed),
         normal_priority_reads = NORMAL_READS.swap(0, Relaxed), expedited_reads = SHORT_STARTS.swap(0, Relaxed),
-        expedited_animation_reads = ANIM_STARTS.swap(0, Relaxed),
+        gpu_ranges_excluded = PROTECTED_RANGES.swap(0, Relaxed),
+        pipeline_bind_hints = BIND_HINTS.swap(0, Relaxed),
+        expedited_polled_title_reads = POLLED_STARTS.swap(0, Relaxed),
         retained_mip_chains = RETAINED_MIPS.swap(0, Relaxed), mapped_geometry_retries = MAPPED_RETRIES.swap(0, Relaxed),
         backoff_timeouts = TIMEOUTS.swap(0, Relaxed), staging_blocked = STAGING_BLOCKED.swap(0, Relaxed),
         "streaming profile (count/total_ms/max_ms/at_least_2ms): {}", parts.join(" ")

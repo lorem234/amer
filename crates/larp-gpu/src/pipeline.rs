@@ -965,6 +965,20 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// A deferred list is about to record this binding. Give the existing
+/// workers the time between recording and replay to load a released PSO.
+pub(crate) fn hint_binding(this: This) {
+    // SAFETY: recording holds the COM object. Only our pipeline table
+    // identifies a Pipeline, other objects need no hint.
+    if this.is_null() || unsafe { (*this).table() } != FUNCTIONS.0.as_ptr() {
+        return;
+    }
+    let p = pipeline(this);
+    if !p.builder && !p.bound.load(std::sync::atomic::Ordering::Relaxed) {
+        make::hint_binding(&p.host);
+    }
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
@@ -972,7 +986,8 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if p.bound.load(Relaxed) || p.bound.swap(true, Relaxed) {
         return;
     }
     let frame = crate::frame::current();

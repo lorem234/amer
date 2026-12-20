@@ -2957,14 +2957,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        let mut busy = self.busy(from, to);
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
@@ -3303,17 +3296,23 @@ impl Shadow {
         joined(ranges.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|r| r.0 < r.1).collect())
     }
 
-    /// The ranges shaders of a submission not yet copied back may be
-    /// writing, cut to title memory `[from, to)`: what a refresh leaves
-    /// alone, as [`Shadow::update`] does.
+    /// Both exact and watched refreshes must skip pending shader writes
+    /// and live GPU buffers inside a wider mirror. Split before consulting
+    /// finals and the page journal so a partial page isn't marked current.
     fn busy(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
-        self.pending
+        let mut skip: Vec<(usize, usize)> = self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|&&(a, e)| a < to && e > from)
             .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect()
+            .collect();
+        let pending = skip.len();
+        crate::regions::exclude_taken(from, to, &mut skip);
+        if skip.len() > pending && crate::play_profile::enabled() {
+            crate::play_profile::PROTECTED_RANGES.fetch_add((skip.len() - pending) as u64, Ordering::Relaxed);
+        }
+        skip
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -5505,6 +5504,27 @@ mod window_reach_tests {
     fn reaches_taken(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> bool {
         let (at, bytes) = window_reach(address, end, window_end, unsized_ask);
         touches_taken(at as usize, bytes as usize)
+    }
+
+    #[test]
+    fn loren_mirror_excludes_taken_bytes_until_release() {
+        // Relative addresses from the stale read at frame 36544.
+        const BASE: usize = 0x7b00_0000_0000;
+        let a = BASE + 0x2100;
+        let b = BASE + 0x3000;
+        let gaps = |start, end, mut pending: Vec<(usize, usize)>| {
+            crate::regions::exclude_taken(start, end, &mut pending);
+            super::outside(start, end, pending)
+        };
+        assert!(take(a, 0xf4));
+        assert_eq!(gaps(BASE, BASE + 151176, vec![]), [(BASE, a), (a + 0xf4, BASE + 151176)]);
+        assert!(take(b, 64));
+        assert!(gaps(a + 1, a + 30, vec![]).is_empty());
+        assert_eq!(gaps(a + 2, b + 20, vec![(a + 5, a + 300)]), [(a + 300, b)]);
+        assert!(untake(a));
+        assert_eq!(gaps(BASE, b, vec![]), [(BASE, b)]);
+        assert!(untake(b));
+        assert_eq!(gaps(BASE, b + 64, vec![]), [(BASE, b + 64)]);
     }
 
     #[test]
