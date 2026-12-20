@@ -60,12 +60,50 @@ impl Shard {
             }
             if let Some((old, _)) = self.data.remove(&old) {
                 self.used -= old.capacity();
+                recycle(old);
             }
         }
         self.order.push_back(key);
         self.used += cost;
         self.data.insert(key, (value, false));
     }
+}
+
+// On a cache miss the decoder overwrites its output prefix. Reuse an
+// evicted buffer only when no reader still owns it. Each worker retains
+// at most one buffer per size band, under 1 MiB total (4..512 KiB).
+thread_local! {
+    static SPARES: [std::cell::Cell<Vec<u8>>; 8] =
+        const { [const { std::cell::Cell::new(Vec::new()) }; 8] };
+}
+
+fn band(size: usize) -> Option<usize> {
+    (4096..=524288).contains(&size).then(|| size.next_power_of_two().ilog2() as usize - 12)
+}
+
+fn recycle(old: Arc<Vec<u8>>) {
+    if let Some(i) = band(old.capacity())
+        && let Ok(bytes) = Arc::try_unwrap(old)
+    {
+        SPARES.with(|slots| slots[i].set(bytes));
+    }
+}
+
+fn decode_buffer(size: usize) -> Vec<u8> {
+    if let Some(i) = band(size) {
+        let mut bytes = SPARES.with(|slots| slots[i].take());
+        // Exact capacity keeps the shard's byte charge unchanged. Short
+        // decodes are truncated before publication and errors replay from
+        // the source, so no unwritten tail ever becomes visible.
+        if bytes.capacity() == size {
+            if larp_gpu::play_profile::enabled() {
+                larp_gpu::play_profile::INFLATE_REUSED_BYTES.fetch_add(bytes.len() as u64, Relaxed);
+            }
+            bytes.resize(size, 0);
+            return bytes;
+        }
+    }
+    vec![0; size]
 }
 
 fn budget_mb(ram: Option<u64>) -> usize {
@@ -197,7 +235,7 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry, HRE
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
         let compressed = super::unpacked_source(request, 0)?;
-        let mut data = vec![0; size as usize];
+        let mut data = decode_buffer(size as usize);
         // #820/#827: a decoder may have written part of a block when it
         // fails, with no reliable byte count. Replay the *same* source in
         // into_destination so the title sees those writes and the GPU is
@@ -466,6 +504,68 @@ pub(super) mod tests {
         let out = archive(&short, 0, 65536, Ok(()));
         assert!(out[..61440].iter().all(|&b| b == 0x33));
         assert!(out[61440..].iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    #[ignore = "optimized build, run alone with --nocapture"]
+    fn benchmark_loren_inflate_churn() {
+        use std::hint::black_box;
+        for size in [16_384, 65_536, 131_072, 524_288] {
+            let compressed = compressed(size);
+            let mut times = Vec::new();
+            let rounds = (64 * MIB) / size;
+            // Unique keys in one shard simulate a continuous scan of cold blocks.
+            let mut cache = Shard::default();
+            for run in 0..10 {
+                let begin = std::time::Instant::now();
+                for i in 0..rounds {
+                    let key = Key { size: size as u32, ..key((run * rounds + i) as u64) };
+                    let mut data = decode_buffer(size);
+                    let n = super::super::inflate(black_box(&compressed), &mut data).unwrap();
+                    assert_eq!(n, size);
+                    data.truncate(n);
+                    black_box(&data);
+                    cache.insert(key, Arc::new(data), size * 16);
+                }
+                if run != 0 { times.push(begin.elapsed().as_micros()); }
+            }
+            times.sort_unstable();
+            println!("zlib size={size} median_us_per_64_mib={}", times[4]);
+        }
+    }
+
+    #[test]
+    fn loren_spares_require_exclusive_ownership_and_exact_capacity() {
+        assert_eq!(band(4095), None);
+        assert_eq!(band(4096), Some(0));
+        assert_eq!(band(4097), Some(1));
+        assert_eq!(band(524288), Some(7));
+        assert_eq!(band(524289), None);
+        SPARES.with(|slots| slots[0].set(Vec::new()));
+        let held = Arc::new(vec![0x41; 4096]);
+        recycle(held.clone());
+        SPARES.with(|slots| assert_eq!(slots[0].take().capacity(), 0));
+        let ptr = held.as_ptr();
+        recycle(held);
+        let data = decode_buffer(4096);
+        assert_eq!(data.as_ptr(), ptr);
+        recycle(Arc::new(vec![3; 8000]));
+        assert_eq!(decode_buffer(8192).capacity(), 8192);
+    }
+
+    #[test]
+    fn loren_recycled_short_decode_does_not_publish_previous_bytes() {
+        let input = compressed(4096);
+        let (req, _) = memory_request(&input, 65536);
+        recycle(Arc::new(vec![0x7e; 65536]));
+        let mut data = decode_buffer(65536);
+        let n = super::super::inflate(&input, &mut data).unwrap();
+        data.truncate(n);
+        let mut out = vec![0xa5; 65536];
+        let n = Entry::Decoded(Arc::new(data)).fill(&req, &mut out).unwrap();
+        assert_eq!(n, 4096);
+        assert!(out[..n].iter().all(|&b| b == 0x33));
+        assert!(out[n..].iter().all(|&b| b == 0xa5));
     }
 
     fn key(i: u64) -> Key {

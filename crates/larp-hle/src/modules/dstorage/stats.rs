@@ -59,18 +59,27 @@ mod off {
 
         pub(crate) fn instant(self) -> std::time::Instant { self.0 }
 
+        #[cfg(test)]
+        pub(crate) fn aged(ms: u64) -> Stamp {
+            Stamp(std::time::Instant::now() - std::time::Duration::from_millis(ms))
+        }
+
         pub(crate) fn age_ms(self) -> u128 {
             self.0.elapsed().as_millis()
         }
     }
 
     pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
-        if !matches!(phase, Phase::Read) {
-            return f();
-        }
+        let timer = match phase {
+            Phase::Read => &play_profile::READ,
+            Phase::Inflate => &play_profile::INFLATE,
+            Phase::Unpack => &play_profile::BCPACK,
+            Phase::Store => &play_profile::STORE,
+            Phase::Write => return f(),
+        };
         let start = play_profile::start();
         let value = f();
-        play_profile::READ.finish(start);
+        timer.finish(start);
         value
     }
     pub(crate) fn started(queued: Stamp) {
@@ -108,6 +117,11 @@ mod on {
         }
 
         pub(crate) fn instant(self) -> std::time::Instant { self.0 }
+
+        #[cfg(test)]
+        pub(crate) fn aged(ms: u64) -> Stamp {
+            Stamp(std::time::Instant::now() - std::time::Duration::from_millis(ms))
+        }
 
         pub(crate) fn age_ms(self) -> u128 {
             self.0.elapsed().as_millis()

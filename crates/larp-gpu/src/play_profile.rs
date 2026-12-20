@@ -70,6 +70,13 @@ impl Timing {
 pub static QUEUE_FULL: Timing = Timing::NEW;
 pub static QUEUED: Timing = Timing::NEW;
 pub static READ: Timing = Timing::NEW;
+// Storage service spans dispatch through destination write. The narrower
+// phase samples below are nested in it. Mip landing is measured separately.
+pub static SERVICE: Timing = Timing::NEW;
+pub static INFLATE: Timing = Timing::NEW;
+pub static INFLATE_REUSED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static BCPACK: Timing = Timing::NEW;
+pub static STORE: Timing = Timing::NEW;
 pub static STATUS: Timing = Timing::NEW;
 pub(crate) static BACKOFF: Timing = Timing::NEW;
 pub(crate) static DISCARD: Timing = Timing::NEW;
@@ -113,7 +120,8 @@ pub(crate) fn report() {
     for (label, timing) in [
         ("pager_lock", &PAGER_LOCK), ("backoff", &BACKOFF), ("discard_wait", &DISCARD),
         ("queue_full", &QUEUE_FULL), ("queued", &QUEUED), ("read", &READ), ("status", &STATUS),
-        ("mip_landing", &LANDING),
+        ("service", &SERVICE), ("inflate", &INFLATE), ("bcpack", &BCPACK),
+        ("store", &STORE), ("mip_landing", &LANDING),
         ("polled_title_queue", &POLLED_TITLE), ("polled_status", &POLLED_STATUS),
         ("title_queue", &TITLE_QUEUE), ("texture_queue", &TEXTURE_QUEUE),
     ] {
@@ -125,6 +133,7 @@ pub(crate) fn report() {
     tracing::info!(
         budget_refused = BUDGET_REFUSED.swap(0, Relaxed), arena_refused = ROOM_REFUSED.swap(0, Relaxed),
         multi_maps_rescued = MAPS_RESCUED.swap(0, Relaxed), idle_card_bytes_released = IDLE_CARD_BYTES.swap(0, Relaxed),
+        inflate_reused_bytes = INFLATE_REUSED_BYTES.swap(0, Relaxed),
         normal_priority_reads = NORMAL_READS.swap(0, Relaxed), expedited_reads = SHORT_STARTS.swap(0, Relaxed),
         gpu_ranges_excluded = PROTECTED_RANGES.swap(0, Relaxed),
         pipeline_bind_hints = BIND_HINTS.swap(0, Relaxed),

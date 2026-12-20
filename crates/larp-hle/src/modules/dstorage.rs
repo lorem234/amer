@@ -510,6 +510,12 @@ const STAGING: u64 = 32 << 20;
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
 
+// A polled marker can block an interaction well before the last four
+// reads. Give only a small, already delayed tail a chance to catch up.
+// The same 1-in-4 bypass budget covers both kinds of tail.
+const POLLED_TAIL: usize = 32;
+const POLLED_WAIT_MS: u128 = 34;
+
 #[derive(Clone, Copy)]
 struct BlockedWinner {
     lane: u64,
@@ -750,7 +756,9 @@ fn work(scheduler: &'static Scheduler, index: usize) {
                 larp_gpu::play_profile::POLLED_TITLE.finish(start);
             }
         }
+        let service = larp_gpu::play_profile::start();
         let result = execute(&job.request, job.into.as_ref());
+        larp_gpu::play_profile::SERVICE.finish(service);
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -858,32 +866,36 @@ impl Lanes {
             }
             bypass_id
         };
-        // Restore short-tail scheduling. An old read in a bulk batch
-        // cannot buy priority on its age alone. Only compare lane heads
-        // and leave at least three weighted starts after each bypass.
+        // Age alone cannot buy priority for a bulk read. Only compare
+        // lane heads and leave three weighted starts after each bypass.
         let id = if self.weighted_due == 0 && self.blocked.is_none()
             && id == winner_id && self.lanes.len() > 1
         {
             let class = self.lanes.get(&id)?.class;
             let finish = self.lanes.iter().filter_map(|(&lane_id, lane)| {
-                let (seq, req, _, _, kind) = lane.reads.front()?;
+                let (seq, req, queued, _, kind) = lane.reads.front()?;
                 let (marker, status) = lane.statuses.front()?;
                 if lane.class < class || *seq >= *marker || req.source_size > 256 << 10
                     || !fits(staging_bytes(req))
                 {
                     return None;
                 }
-                // Sequence numbers are global. Count only this lane's
-                // remaining reads up to its first outstanding marker.
-                let left = lane.reads.iter().take(5).take_while(|r| r.0 < *marker).count();
-                if left > 4 { return None; }
-                // A small non-texture group the title is already polling
-                // can gate an interaction (including a clip). No name or
-                // particular asset type is assumed.
-                let rank = match (status.entry().polled.load(Ordering::Relaxed), kind) {
-                    (true, StreamKind::Title) if req.destination_size <= 1 << 20 => 0,
-                    (true, _) => 1,
-                    _ => 2,
+                // Sequence numbers span lanes. Probe the fifth and 33rd
+                // entries directly, never scan a whole batch under the lock.
+                let before = |i| lane.reads.get(i).is_some_and(|r| r.0 < *marker);
+                if before(POLLED_TAIL) { return None; }
+                let polled = status.entry().polled.load(Ordering::Relaxed);
+                let title = polled && *kind == StreamKind::Title && req.destination_size <= 1 << 20;
+                let (rank, left) = if before(4) {
+                    if !title || queued.age_ms() < POLLED_WAIT_MS {
+                        return None;
+                    }
+                    // Keep existing short tails first. Only the front of
+                    // the lane is eligible, never work past its marker.
+                    (3, lane.reads.partition_point(|r| r.0 < *marker))
+                } else {
+                    let rank = if title { 0 } else if polled { 1 } else { 2 };
+                    (rank, lane.reads.iter().take(4).take_while(|r| r.0 < *marker).count())
                 };
                 Some(((std::cmp::Reverse(lane.class), rank, left, *seq), lane_id))
             }).min_by_key(|&(rank, _)| rank);
@@ -2247,9 +2259,9 @@ mod queue_tests {
     fn loren_poll_does_not_promote_long_batches() {
         let array = status_array_for_test(1);
         let mut lanes = test_lanes(16 << 20);
-        lanes.lanes.insert(1, Lane::new(0, 16));
-        lanes.lanes.insert(2, Lane::new(0, 16));
-        for _ in 0..5 { push_read(&mut lanes, 2, 128); }
+        lanes.lanes.insert(1, Lane::new(0, 64));
+        lanes.lanes.insert(2, Lane::new(0, 64));
+        for _ in 0..=POLLED_TAIL { push_read(&mut lanes, 2, 128); }
         let slow = lanes.lanes.get_mut(&2).unwrap();
         slow.clock = 1 << 20;
         slow.unsubmitted.push(test_status(array, 0));
@@ -2259,7 +2271,7 @@ mod queue_tests {
         let first = lanes.start().unwrap();
         assert_eq!(first.lane, 1);
         lanes.finish(&first, Ok(()));
-        for _ in 0..5 {
+        for _ in 0..=POLLED_TAIL {
             let job = lanes.start().unwrap();
             assert!(job.polled_title);
             lanes.finish(&job, Ok(()));
