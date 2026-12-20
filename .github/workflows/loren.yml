@@ -123,7 +123,7 @@ jobs:
           $assembly = [Reflection.Assembly]::LoadFrom("$pwd/dist/AmerLoren.exe")
           $type = $assembly.GetType('AmerLauncher.LauncherForm', $true)
           $claim = $type.GetMethod('ClaimTraining', [Reflection.BindingFlags]'NonPublic, Static')
-          $testRoot = Join-Path $env:RUNNER_TEMP 'Loren training test'
+          $testRoot = [IO.Path]::Combine($env:RUNNER_TEMP, 'Loren training test')
           New-Item -Type Directory -Path "$testRoot/pgo", "$testRoot/bin" | Out-Null
           New-Item -Type File -Path "$testRoot/bin/larp-loren-train.exe" | Out-Null
           Set-Content "$testRoot/BUILD.txt" "test $env:LARP_COMMIT"
