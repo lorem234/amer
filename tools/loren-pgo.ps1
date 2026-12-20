@@ -15,7 +15,7 @@ pwsh -File tools/loren-pgo.ps1 Generate
 pwsh -File tools/loren-pgo.ps1 Use
 #>
 [CmdletBinding()]
-param([Parameter(Mandatory)][ValidateSet('Generate', 'Use')][string]$Mode)
+param([Parameter(Mandatory)][ValidateSet('Generate', 'Use')][string]$Mode, [string]$Installation)
 
 $ErrorActionPreference = 'Stop'
 $saved = @{}
@@ -32,6 +32,10 @@ try {
     $target = 'x86_64-pc-windows-msvc'
     $root = Join-Path $PWD "target/loren-pgo/$revision"
     $raw = Join-Path $root 'raw'
+    if ($Installation) {
+        if ($Mode -ne 'Use') { throw 'Installation is only a source of gameplay counters' }
+        $raw = Join-Path (Resolve-Path -LiteralPath $Installation).Path "pgo/$revision/raw"
+    }
     $data = Join-Path $root 'game.profdata'
     $out = Join-Path $root $Mode
     if ($Mode -eq 'Use' -and !(Get-ChildItem -LiteralPath $raw -Filter '*.profraw' -File -ErrorAction SilentlyContinue |
@@ -46,13 +50,14 @@ try {
     $env:LARP_BUILD = '5.2.8.1-loren'
     $env:LARP_COMMIT = $revision
     $env:CARGO_INCREMENTAL = '0'
-    $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
-    $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+    # Match the normal Play release profile (Cargo.toml).
+    Remove-Item -LiteralPath Env:CARGO_PROFILE_RELEASE_LTO,Env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS -ErrorAction SilentlyContinue
     $flags = @('-Ctarget-cpu=x86-64-v3')
     if ($Mode -eq 'Generate') {
         New-Item -Type Directory -Force -Path $raw | Out-Null
         $flags += @('--cfg', 'larp_pgo_collect', "-Cprofile-generate=$raw")
     } else {
+        New-Item -ItemType Directory -Force -Path $root | Out-Null
         & $merge merge --failure-mode=any -o $data $raw
         if ($LASTEXITCODE) { throw 'Profile merge failed' }
         $flags += "-Cprofile-use=$data"

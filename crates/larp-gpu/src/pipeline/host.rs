@@ -543,6 +543,8 @@ pub(crate) struct Stage {
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
+    /// Compiled per pipeline, never holds live descriptor values or addresses.
+    pub(crate) material: Box<[MaterialOp]>,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -598,6 +600,43 @@ pub(crate) struct TablePlan {
     /// computed ones. Diagnostics builds.
     #[cfg(feature = "diagnostics")]
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
+}
+
+/// The native binder gathers a consecutive constant range with one root
+/// lookup and one copy. Preserve program order, including repeated writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaterialOp {
+    Constants { slot: u8, src: u32, dst: u32, len: u32 },
+    Table { slot: u8, dst: u32 },
+    Shifts(u32),
+    Bias { slot: u8, dst: u32 },
+    Other(larp_shader::emit::UserData),
+}
+
+pub(crate) fn material_ops(words: &[larp_shader::emit::UserData]) -> Box<[MaterialOp]> {
+    use larp_shader::{RootType, emit::{USER_DIRECT_SHIFTS, USER_VIEW_BIAS}};
+    let mut ops = Vec::with_capacity(words.len());
+    for &u in words {
+        let (slot, dst) = (u.slot, u.index);
+        let op = match u.root {
+            RootType::Constants => {
+                if let Some(MaterialOp::Constants { slot: prev, src, dst: start, len }) = ops.last_mut()
+                    && *prev == slot && start.checked_add(*len) == Some(dst)
+                    && src.checked_add(*len) == Some(u.dword)
+                {
+                    *len += 1;
+                    continue;
+                }
+                MaterialOp::Constants { slot, src: u.dword, dst, len: 1 }
+            }
+            RootType::Table => MaterialOp::Table { slot, dst },
+            RootType::Other(USER_DIRECT_SHIFTS) => MaterialOp::Shifts(dst),
+            RootType::Other(USER_VIEW_BIAS) => MaterialOp::Bias { slot, dst },
+            _ => MaterialOp::Other(u),
+        };
+        ops.push(op);
+    }
+    ops.into_boxed_slice()
 }
 
 impl Plan {
@@ -694,6 +733,7 @@ impl Plan {
             })
             .collect();
         Plan {
+            material: material_ops(&host.user_data),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),

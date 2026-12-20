@@ -38,6 +38,62 @@ enum Root {
     View(u64, u64),
 }
 
+#[inline]
+fn material_constants(roots: &[Root], slot: u8, src: u32, dest: &mut [u32]) {
+    let Some(Root::Constants(words)) = roots.get(usize::from(slot)) else {
+        dest.fill(0);
+        return;
+    };
+    let words = words.get(src as usize..).unwrap_or_default();
+    let n = words.len().min(dest.len());
+    dest[..n].copy_from_slice(&words[..n]);
+    dest[n..].fill(0);
+}
+
+#[cfg(test)]
+mod native_material_tests {
+    use super::{Root, RootType, material_constants};
+    use crate::pipeline::host::{MaterialOp, material_ops};
+    use larp_shader::emit::UserData;
+
+    #[test]
+    fn material_plan_matches_live_scalar_reads_including_gaps_and_overwrites() {
+        let words = [(1, 1, 0), (1, 2, 1), (1, 3, 2), (1, 0, 4), (0, 1, 5),
+                     (2, 0, 6), (2, 1, 7), (3, 0, 6), (1, 0, 7)]
+            .map(|(slot, dword, index)| UserData { slot, dword, index, root: RootType::Constants });
+        let ops = material_ops(&words);
+        assert_eq!(ops.len(), 6);
+        for n in 0..=5 {
+            let roots = [Root::Table(57), Root::Constants((10..10+n).collect()), Root::Constants(vec![7, 8])];
+            let mut expected = [0; 8];
+            let mut actual = [0; 8];
+            for u in words {
+                expected[u.index as usize] = match roots.get(u.slot as usize) {
+                    Some(Root::Constants(v)) => v.get(u.dword as usize).copied().unwrap_or(0),
+                    _ => 0,
+                };
+            }
+            for &op in &ops {
+                let MaterialOp::Constants { slot, src, dst, len } = op else { panic!() };
+                material_constants(&roots, slot, src, &mut actual[dst as usize..(dst + len) as usize]);
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn table_and_host_words_break_constant_spans() {
+        let words = [RootType::Constants, RootType::Table, RootType::Other(larp_shader::emit::USER_DIRECT_SHIFTS),
+                     RootType::Other(larp_shader::emit::USER_VIEW_BIAS), RootType::Constants]
+            .map(|root| UserData { slot: 4, dword: 0, index: 3, root });
+        let ops = material_ops(&words);
+        assert_eq!(ops.len(), 5);
+        assert_eq!(ops[1], MaterialOp::Table { slot: 4, dst: 3 });
+        assert_eq!(ops[2], MaterialOp::Shifts(3));
+        assert_eq!(ops[3], MaterialOp::Bias { slot: 4, dst: 3 });
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
@@ -4039,30 +4095,33 @@ impl State {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
-                for u in &t.host.user_data {
-                    if u.root == RootType::Other(larp_shader::emit::USER_DIRECT_SHIFTS) {
-                        values[u.index as usize] = direct_shifts;
-                        continue;
+                use crate::pipeline::host::MaterialOp;
+                for &op in &plan.material {
+                    match op {
+                        MaterialOp::Constants { slot, src, dst, len } => {
+                            let roots = self.roots_ref(compute);
+                            let dst = dst as usize;
+                            material_constants(roots, slot, src, &mut values[dst..dst + len as usize]);
+                        }
+                        MaterialOp::Table { slot, dst } => {
+                            values[dst as usize] = made.iter().find(|m| m.0 == slot)
+                                .map(|m| m.1)
+                                .unwrap_or_else(|| self.user_value(compute, slot, RootType::Table, 0));
+                        }
+                        MaterialOp::Shifts(dst) => values[dst as usize] = direct_shifts,
+                        MaterialOp::Bias { slot, dst } => {
+                            let roots = if compute { &self.compute } else { &self.graphics };
+                            values[dst as usize] = view_bias(roots, &self.upload_blocks, slot, |a| {
+                                self.memo.find(a, 1, Asker::ViewBias)
+                            });
+                        }
+                        MaterialOp::Other(u) => {
+                            values[u.index as usize] = match u.root {
+                                RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, memory.as_ref()),
+                                _ => self.user_value(compute, u.slot, u.root, u.dword),
+                            };
+                        }
                     }
-                    if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
-                        values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
-                        });
-                        continue;
-                    }
-                    if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
-                        continue;
-                    }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    values[u.index as usize] = match listed {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
-                    };
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
@@ -5885,16 +5944,19 @@ impl State {
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
-        };
+    fn table_entry(&self, list: &HostList, u: &UsedResource, table: u64, heap: Option<&crate::descriptor::Heap>) {
         let handle = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(heap) = self.heap_of(handle) else {
-            return;
-        };
-        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return;
+        // Most entries stay in the base heap. Reuse that lookup for bounds,
+        // mirror and residency. Preserve the cross-heap fallback for unusual
+        // offsets, including the old base-heap host-count rule.
+        let (host, index) = match heap.and_then(|h| Some((h.host()?, h.index(handle)?))) {
+            Some((host, index)) if index < host.count() => (host, index),
+            Some(_) => return,
+            None => {
+                let Some(h) = self.heap_of(handle) else { return };
+                let (Some(host), Some(index)) = (h.host(), h.index(handle)) else { return };
+                (host, index)
+            }
         };
         #[cfg(feature = "diagnostics")]
         crate::nullviews::clear();
@@ -5914,22 +5976,6 @@ impl State {
         }
     }
 
-    /// Whether the table entry `u` names lies at or past the host heap's
-    /// count: the title's slot there has no host slot of its own.
-    fn past_host(&self, u: &UsedResource, compute: bool) -> bool {
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return false;
-        };
-        let end = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(heap) = self.heap_of(table) else {
-            return false;
-        };
-        let (Some(host), Some(index)) = (heap.host(), heap.index(end)) else {
-            return false;
-        };
-        index >= host.count()
-    }
-
     /// For a stage that reads no table through lists: the host slots of
     /// the entries `used` names in sampler tables, made from the title's
     /// records. (The translator reads every view descriptor of a table
@@ -5946,8 +5992,8 @@ impl State {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
                 continue;
             };
-            if self.heap_of(table).is_some_and(|h| h.samplers()) && !self.past_host(u, compute) {
-                self.table_entry(list, u, compute);
+            if let Some(heap) = self.heap_of(table).filter(|h| h.samplers()) {
+                self.table_entry(list, u, table, Some(heap));
             }
         }
     }
@@ -6073,10 +6119,9 @@ impl State {
             // is a sampler heap: the table is of the view heap exactly
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
+                let base = self.heap_of(table);
                 for u in &table_plan.used {
-                    if !self.past_host(u, compute) {
-                        self.table_entry(list, u, compute);
-                    }
+                    self.table_entry(list, u, table, base);
                 }
                 continue;
             };

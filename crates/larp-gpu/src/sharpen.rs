@@ -11,6 +11,9 @@
 //! FidelityFX (7). Off
 //! by default, as on the console.
 //!
+//! On full-size NGX evaluations, write directly to the NIS input. The
+//! title output remains a UAV until NIS writes the final result. No copy.
+//!
 //! # The pass ([`record`])
 //!
 //! NVIDIA's sources (Image Scaling SDK 1.0.3, MIT: `nis/LICENSE.txt`),
@@ -19,7 +22,7 @@
 //! `D3DCompile` at the first pass (`crate::host::compile`, cs_5_1; NIS's
 //! HLSL 5 path takes both compilers it may be, Microsoft's and Wine's
 //! vkd3d-shader). NIS reads one texture and writes another; DLSS wrote the
-//! title's output, so the output's first subresource is copied into a
+//! title's output in the fallback path, so its first subresource is copied into a
 //! texture of ours (made for its size and format, again when they change)
 //! and NIS writes from that back into the output. The output stands in the
 //! unordered access layout the title hands it in (`crate::dlss` `output`):
@@ -318,12 +321,14 @@ impl Pass {
 
     /// Our texture for an output of `desc`: the one there is if it has the
     /// output's size and format, else a new one in the common layout.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
+    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool, direct: bool) -> Option<ID3D12Resource> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = copy.as_ref() {
             // SAFETY: a live resource.
             let d = unsafe { c.GetDesc() };
-            if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
+            if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format)
+                && (!direct || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+            {
                 return Some(c.clone());
             }
         }
@@ -339,7 +344,7 @@ impl Pass {
             MipLevels: 1,
             Alignment: 0,
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_NONE,
+            Flags: if direct { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
             ..*desc
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -358,6 +363,7 @@ impl Pass {
         };
         let made = match (result, made) {
             (Ok(()), Some(t)) => t,
+            _ if direct => return None, // retry with the ordinary SRV-only allocation
             (result, _) => {
                 give_up(format!("a copy of the output ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0));
                 return None;
@@ -371,7 +377,8 @@ impl Pass {
             format = desc.Format.0,
             mode = if hdr { "linear HDR" } else { "SDR" },
             strength = strength(),
-            "sharpening: NVIDIA Image Scaling on DLSS's picture; a copy of the output made for its size and format"
+            direct,
+            "sharpening: NVIDIA Image Scaling input created"
         );
         *copy = Some(made.clone());
         Some(made)
@@ -392,27 +399,84 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
-/// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
-/// writing `output` (the host texture of the title's output) in linear HDR
-/// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
-/// pass is recorded behind it (module comment), and the title's state is
-/// set again by its next draw or dispatch.
+// Snapshot the strength, pipeline and resources together. F10 changes on
+// another thread must never leave a successful evaluation without an output.
+pub(crate) struct Prepared {
+    pass: &'static Pass,
+    pipeline: &'static ID3D12PipelineState,
+    output: ID3D12Resource,
+    copy: ID3D12Resource,
+    desc: D3D12_RESOURCE_DESC,
+    strength: f32,
+    hdr: bool,
+}
+
+fn full_output(desc: &D3D12_RESOURCE_DESC, size: [u32; 2]) -> bool {
+    desc.Width == u64::from(size[0]) && desc.Height == size[1] && desc.MipLevels == 1
+        && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1
+        && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+fn prepare(output: *mut c_void, hdr: bool, size: Option<[u32; 2]>) -> Option<Prepared> {
+    let strength = strength();
+    if strength <= 0.0 || GIVEN_UP.get().is_some() {
+        return None;
+    }
+    // SAFETY: the host texture is live for the duration of the dispatch.
+    let output = unsafe { ID3D12Resource::from_raw_borrowed(&output) }?;
+    let desc = unsafe { output.GetDesc() };
+    if size.is_some_and(|s| !full_output(&desc, s)) {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let pass = pass(&host.device)?;
+    let pipeline = pass.pipeline(&host.device, hdr)?;
+    let copy = pass.copy(&host.device, &desc, hdr, size.is_some())?;
+    Some(Prepared { pass, pipeline, output: output.clone(), copy, desc, strength, hdr })
+}
+
+pub(crate) fn begin_ngx(list: &HostList, output: *mut c_void, hdr: bool, size: [u32; 2]) -> Option<Prepared> {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| crate::play_profile::enabled()
+        && !std::env::var_os("LARP_DIRECT_NIS").is_some_and(|v| v == "0")) {
+        return None;
+    }
+    let p = prepare(output, hdr, Some(size))?;
+    let [to, _] = crate::barriers::around(&p.copy, FIRST, LAYOUT_COMMON, crate::barriers::ACCESS_UNORDERED_ACCESS);
+    crate::barriers::record_textures(&list.list, &[to]);
+    list.keep(&p.copy);
+    Some(p)
+}
+
+impl Prepared {
+    pub(crate) fn input(&self) -> *mut c_void {
+        self.copy.as_raw()
+    }
+    pub(crate) fn finish(self, list: &HostList, state: &mut crate::draw::State, success: bool) {
+        let [_, back] = crate::barriers::around(&self.copy, FIRST, LAYOUT_COMMON, crate::barriers::ACCESS_UNORDERED_ACCESS);
+        crate::barriers::record_textures(&list.list, &[back]);
+        if success {
+            crate::barriers::record_twin_uav(list, &self.output);
+            dispatch(list, state, self, true);
+        }
+    }
+}
+
 pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
-    let strength = strength();
-    if strength <= 0.0 || GIVEN_UP.get().is_some() {
-        return;
+    if let Some(p) = prepare(output, hdr, None) {
+        dispatch(list, state, p, false);
     }
-    // SAFETY: the host texture of the title's output, alive while the
-    // title's resource is, through this call.
-    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
-    let Some(host) = crate::host::host() else { return };
-    let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
-    // SAFETY: a live resource.
-    let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
+}
+
+fn dispatch(list: &HostList, state: &mut crate::draw::State, p: Prepared, direct: bool) {
+    let Prepared { pass, pipeline, output, copy, desc, strength, hdr } = p;
+    let output = &output;
+    let host = crate::host::host().expect("NIS pass prepared on host");
+    LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
+    HDR.store(hdr, Relaxed);
     let (width, height) = (desc.Width as u32, desc.Height);
     let constants = config(strength, width, height, hdr);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
@@ -440,7 +504,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
     crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.note_op(|| format!("NIS sharpening: direct={direct}"));
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
@@ -450,9 +514,11 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
-        l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
+        if !direct {
+            crate::barriers::record_textures(l, &[output_there, copy_there]);
+            l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
+            crate::barriers::record_textures(l, &[output_back, copy_back]);
+        }
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
@@ -460,7 +526,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
     }
-    list.keep(&copy);
+    if !direct { list.keep(&copy); }
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
 }
@@ -502,4 +568,26 @@ pub(crate) fn report(frames: f64) {
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod nis_tests {
+    use super::*;
+    #[test]
+    fn direct_ngx_requires_full_single_uav() {
+        let size = [1920, 1080];
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1920, Height: 1080,
+            MipLevels: 1, DepthOrArraySize: 1, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        d.SampleDesc.Count = 1;
+        assert!(full_output(&d, size));
+        assert!(!full_output(&d, [960, 544]));
+        d.MipLevels = 2;
+        assert!(!full_output(&d, size));
+        d.MipLevels = 1;
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        assert!(!full_output(&d, size));
+    }
 }

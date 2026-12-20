@@ -2025,6 +2025,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             (None, None)
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+        let nis = crate::sharpen::begin_ngx(list, out, ctx.flags & FFX_HDR != 0, upscale);
         crate::cardzones::own(list, CARD_UPSCALING);
         let (result, reset) = {
             let _held = lock();
@@ -2040,7 +2041,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             let reset = feature.history.needs_reset(dispatch, reset);
             map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
+            map.set_resource(c"Output", nis.as_ref().map_or(out, |p| p.input()));
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
@@ -2079,11 +2080,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
+        let direct = nis.is_some();
+        if let Some(nis) = nis {
+            nis.finish(list, state, succeeded(result));
+        }
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            if !direct {
+                crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(

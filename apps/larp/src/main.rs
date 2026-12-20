@@ -218,7 +218,8 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 #[cfg(windows)]
 fn portable_paths() -> Result<()> {
     let exe = std::env::current_exe()?;
-    if !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("larp-loren.exe")) {
+    if !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("larp-loren.exe")
+        || (cfg!(larp_pgo_collect) && n.eq_ignore_ascii_case("larp-loren-train.exe"))) {
         return Ok(());
     }
     let bin = exe.parent().unwrap();

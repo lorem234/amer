@@ -68,8 +68,10 @@ const ADAPTIVE_FILTER_PCT: u64 = 60;
 /// When startup load sees `data_end` at or above this percentage of `cap`,
 /// compact the store down to `AUTO_TRIM_TARGET_PCT` keeping small hot and
 /// newest entries so users never need manual cleanup and never hit `FULL`.
-const AUTO_TRIM_TRIGGER_PCT: u64 = 85;
-const AUTO_TRIM_TARGET_PCT: u64 = 50;
+// Preserve warm blocks across starts. Leave room for new admissions and
+// compact before the append-only store fills. A smaller disk cap still wins.
+const AUTO_TRIM_TRIGGER_PCT: u64 = 90;
+const AUTO_TRIM_TARGET_PCT: u64 = 72;
 /// Power-of-two slots for the in-RAM 2-hit ghost admission filter (512 KiB).
 const GHOST_SLOTS: usize = 65_536;
 /// Largest thread-local read/write scratch buffer retained between requests.
@@ -1353,15 +1355,15 @@ mod tests {
     }
 
     #[test]
-    fn startup_load_trims_oldest_above_85_percent_keeping_small_and_newest() {
+    fn startup_load_trims_only_near_capacity_keeping_small_and_newest() {
         let dir = TempDir::new("trim");
-        let cap = 2 << 20; // 2 MiB store; trigger at 85% (~1.7 MiB), target 50% (1 MiB)
+        let cap = 2 << 20; // 2 MiB store; trigger at 90%, target 72%
         let store = Store::new(&dir.0, cap);
         let mut files = load(&store, &dir.0).expect("init store");
         let file = fake_file("G:\\data\\world.rpf");
         let mut write_buf = Vec::new();
 
-        // 1. Write 4 early small entries (<= 64 KiB) and 10 large blocks (200 KiB each, ~2 MiB total).
+        // 1. Write 4 early small entries (<= 64 KiB) and 9 large blocks (200 KiB each).
         let mut small_keys = Vec::new();
         for i in 0..4u64 {
             let data = vec![(0x10 + i) as u8; 16 << 10];
@@ -1381,15 +1383,22 @@ mod tests {
         drop(files);
         READER.with(|c| c.borrow_mut().open = None);
 
-        // 2. Reload -> automatic startup trim down to <= 50% cap.
+        // A little more headroom keeps the entire existing cache (formerly
+        // trimmed to half at 85%). Restoring the smaller cap compacts it.
+        let warm = Store::new(&dir.0, cap + (80 << 10));
+        let before = load(&warm, &dir.0).expect("warm reload");
+        let bytes = before.data_end;
+        assert!(bytes * 100 >= warm.cap * 85 && bytes * 100 < warm.cap * AUTO_TRIM_TRIGGER_PCT);
+        drop(before);
         let reloaded = Store::new(&dir.0, cap);
         let reloaded_files = load(&reloaded, &dir.0).expect("reload and trim");
         assert!(
-            reloaded_files.data_end <= cap / 2,
+            reloaded_files.data_end <= cap * AUTO_TRIM_TARGET_PCT / 100,
             "expected data_end <= {}, got {}",
-            cap / 2,
+            cap * AUTO_TRIM_TARGET_PCT / 100,
             reloaded_files.data_end
         );
+        assert!(reloaded_files.data_end > cap * 60 / 100);
         // Oldest large blocks must be dropped, newest large blocks & small hot entries preserved and readable.
         assert!(Wanted { key: large_keys[0].0, file: &file }.get_from(&reloaded).is_none());
         let newest = large_keys.last().unwrap();

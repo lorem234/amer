@@ -3333,6 +3333,33 @@ namespace AmerLauncher
             ApplySeriesS2xScheduling(env, processors, cpu);
         }
 
+        // A revision-specific marker is installed only for an explicitly requested
+        // training session. Neither shader preparation nor shortcuts can claim it.
+        internal static string ClaimTraining(string root, bool normalPlay, Dictionary<string, string> env)
+        {
+            if (!normalPlay) return null;
+            string dir = Path.Combine(root, "pgo");
+            string marker = Path.Combine(dir, "next-play.txt");
+            string trainer = Path.Combine(root, @"bin\larp-loren-train.exe");
+            if (!File.Exists(marker) || !File.Exists(trainer)) return null;
+            try
+            {
+                string revision = File.ReadAllText(marker).Trim();
+                if (!Regex.IsMatch(revision, "^[a-f0-9]{40}$") ||
+                    !File.ReadAllText(Path.Combine(root, "BUILD.txt")).Trim().EndsWith(" " + revision, StringComparison.Ordinal))
+                    return null;
+                string raw = Path.Combine(dir, revision, "raw");
+                Directory.CreateDirectory(raw);
+                string claimed = Path.Combine(dir, revision, "started.txt");
+                File.Move(marker, claimed);
+                env["LLVM_PROFILE_FILE"] = Path.Combine(raw, "play-%p.profraw");
+                env["LARP_PGO_TRAINING"] = "1";
+                return claimed;
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
         private void LaunchGame(bool precompile, bool seriesS30 = false)
         {
             if (_downloadingRuntimes || (_activeProc != null && !_activeProc.HasExited)) return;
@@ -3703,8 +3730,15 @@ namespace AmerLauncher
             _activeLogPath = Path.Combine(logDir, "play.log");
             _activeArchivePath = Path.Combine(logDir, string.Format("play-{0}.log", DateTime.Now.ToString("yyyyMMdd-HHmmss")));
 
+            string training = ClaimTraining(_larpRoot, !precompile && !seriesS30 && !isLegacyBin, env);
+            if (training != null)
+            {
+                larpExe = Path.Combine(_larpRoot, @"bin\larp-loren-train.exe");
+                env["LARP_LAUNCHER_F10"] = "managed";
+                _activeArchivePath = Path.ChangeExtension(_activeArchivePath, "training.log");
+            }
             bool useTemp60 = _cfg.Force60Hz && !precompile;
-            if (_cfg.AfterLaunch == "close" && !precompile && !useTemp60)
+            if (_cfg.AfterLaunch == "close" && !precompile && !useTemp60 && training == null)
             {
                 ProcessStartInfo dpsi = new ProcessStartInfo { FileName = "cmd.exe", Arguments = string.Format("/c \"\"{0}\" {1} > \"{2}\" 2>&1\"", larpExe, argLine, _activeLogPath), WorkingDirectory = _larpRoot, UseShellExecute = false, CreateNoWindow = true };
                 ScrubAndSetEnv(dpsi, env);
@@ -3733,11 +3767,14 @@ namespace AmerLauncher
                 _activeProc.ErrorDataReceived += OnProcessOutput;
                 _activeProc.Exited += OnProcessExited;
                 _activeProc.Start();
+                bool collecting = training != null;
+                training = null; // a successful start consumes the request
                 _activeProc.BeginOutputReadLine();
                 _activeProc.BeginErrorReadLine();
 
                 SetRunningUiState(true, precompile);
                 if (precompile) StartHidingPreloadWindow();
+                if (collecting) _lblHeroStatus.Text = "Training this session - normal performance resumes on the next Play";
                 if (seriesS30) _lblHeroStatus.Text = seriesSFg
                     ? "Series S · 1080p DLSS · Target 30 rendered / 60 displayed FPS"
                     : "Series S · 1080p DLSS · 30 FPS target · Frame generation off";
@@ -3746,6 +3783,12 @@ namespace AmerLauncher
             catch (Exception ex)
             {
                 RestoreDisplayIfSwitched(); CloseLogWriter();
+                if (training != null)
+                {
+                    try { File.Move(training, Path.Combine(_larpRoot, @"pgo\next-play.txt")); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
                 MessageBox.Show("Failed to launch:\n" + ex.Message, "AMER", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -4569,7 +4612,7 @@ namespace AmerLauncher
 
         private static bool IsGameProcessRunning()
         {
-            return Process.GetProcessesByName("larp-loren").Length > 0 || Process.GetProcessesByName("larp-loren-legacy").Length > 0;
+            return Process.GetProcessesByName("larp-loren").Length > 0 || Process.GetProcessesByName("larp-loren-train").Length > 0 || Process.GetProcessesByName("larp-loren-legacy").Length > 0;
         }
 
         private void ClearCompiledShaderCache()

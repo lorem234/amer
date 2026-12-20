@@ -1714,70 +1714,13 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
     })
 }
 
-const COMPUTE_ONE: u64 = Plain::COMPUTE_CONSTANT as u64;
-const GRAPHICS_ONE: u64 = Plain::GRAPHICS_CONSTANT as u64;
-
-#[inline]
-fn root_binding(op: u64) -> bool {
-    matches!(op, TABLE | ROOT_VIEW | COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS | COMPUTE_ONE | GRAPHICS_ONE)
-}
-
-// Each binding retains its own descriptor stamp, address, and constant offset.
-// Do not cross the next abandonment poll, a pipeline change or any other op.
-#[inline]
-fn next_binding<'a>(
-    pending: &mut std::iter::Peekable<impl Iterator<Item = (u64, &'a [u64])>>,
-    calls: u64,
-) -> Option<(u64, &'a [u64])> {
-    if calls % 64 == 63 {
-        return None;
-    }
-    pending.next_if(|&(op, _)| root_binding(op))
-}
-
-#[inline]
-fn apply_binding(s: &mut crate::draw::State, op: u64, w: &[u64]) {
-    let high = (w[0] >> 32) as u32;
-    match op {
-        TABLE => s.set_table_noted(w[0] & 1 != 0, high, w[1], (w[0] & 2 != 0).then_some(w[2])),
-        ROOT_VIEW => s.set_view(w[0] & 1 != 0, high, w[1], w[2]),
-        COMPUTE_ONE | GRAPHICS_ONE => s.set_constants(op == COMPUTE_ONE, w[0] as u32, &[w[1] as u32], w[2] as u32),
-        COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => {
-            let count = w[1] as usize;
-            let words = &w[2..];
-            assert!(count <= words.len() * 2);
-            // SAFETY: packed by constants(), u64 storage is aligned for u32
-            // and the checked length excludes the final padding word.
-            let values = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u32>(), count) };
-            s.set_constants(op == COMPUTE_CONSTANTS, w[0] as u32, values, high);
-        }
-        _ => unreachable!(),
-    }
-}
-
-#[test]
-fn binding_batch_preserves_draw_and_poll_boundaries() {
-    let mut ops = commands(&[TABLE, COMPUTE_ONE, GRAPHICS_CONSTANTS, ROOT_VIEW, Plain::DRAW as u64, TABLE]).peekable();
-    assert_eq!(next_binding(&mut ops, 62).unwrap().0, TABLE);
-    assert!(next_binding(&mut ops, 63).is_none());
-    assert_eq!(ops.next().unwrap().0, COMPUTE_ONE);
-    assert_eq!(next_binding(&mut ops, 64).unwrap().0, GRAPHICS_CONSTANTS);
-    assert_eq!(next_binding(&mut ops, 65).unwrap().0, ROOT_VIEW);
-    assert!(next_binding(&mut ops, 66).is_none());
-    assert_eq!(ops.next().unwrap().0, Plain::DRAW as u64);
-    for op in [RESET, CLOSE, UPLOAD, BARRIER, HEAPS, Plain::SET_PIPELINE as u64] {
-        assert!(!root_binding(op));
-    }
-}
-
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
-    let mut pending = commands(stream).peekable();
-    while let Some((op, w)) = pending.next() {
+    for (op, w) in commands(stream) {
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
@@ -1794,16 +1737,6 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             continue;
         }
         if skip && op != CLOSE && op != RESET {
-            continue;
-        }
-        if root_binding(op) {
-            with_state(list, |_, s| {
-                apply_binding(s, op, w);
-                while let Some((next, args)) = next_binding(&mut pending, calls) {
-                    calls += 1;
-                    apply_binding(s, next, args);
-                }
-            });
             continue;
         }
         if run_plain(op, list, w) {
@@ -1844,6 +1777,22 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
             HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+            COMPUTE_CONSTANTS => {
+                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+            }
+            GRAPHICS_CONSTANTS => {
+                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+            }
+            TABLE => {
+                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
+                let (handle, layout) = (w[1], noted.then_some(w[2]));
+                with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
+            }
+            ROOT_VIEW => {
+                let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
+                let (address, size) = (w[1], w[2]);
+                with_state(list, |_, s| s.set_view(compute, slot, address, size));
+            }
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
             VERTEX_BUFFERS => {
                 let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
