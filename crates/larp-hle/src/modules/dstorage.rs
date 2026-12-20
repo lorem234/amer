@@ -830,15 +830,23 @@ impl Lanes {
         {
             let class = self.lanes.get(&id)?.class;
             let finish = self.lanes.iter().filter_map(|(&lane_id, lane)| {
-                let (seq, req, _, _) = lane.reads.front()?;
-                let (marker, _) = lane.statuses.front()?;
-                let left = marker.checked_sub(*seq)?;
-                if lane.class < class || !(1..=4).contains(&left)
-                    || req.source_size > 256 << 10 || !fits(staging_bytes(req))
-                {
+                let (seq, req, _, into) = lane.reads.front()?;
+                if lane.class < class || !fits(staging_bytes(req)) {
                     return None;
                 }
-                Some(((std::cmp::Reverse(lane.class), left, *seq), lane_id))
+                let left = lane.statuses.front()
+                    .and_then(|(marker, _)| marker.checked_sub(*seq))
+                    .unwrap_or(u64::MAX);
+                let finishing = (1..=4).contains(&left) && req.source_size <= 256 << 10;
+                // The title sets class 2/3 for high/real-time work. A detail
+                // read can also be urgent even without a nearby status marker.
+                // Bound the bytes advanced as well as the frequency.
+                let small = req.destination_size.max(req.source_size) <= 1 << 20;
+                let detail = small && into.as_ref().is_some_and(Destination::detail_read);
+                if !finishing && !detail && !(lane.class > class && small) {
+                    return None;
+                }
+                Some(((std::cmp::Reverse(lane.class), !detail, left, *seq), lane_id))
             }).min_by_key(|&(rank, _)| rank);
             finish.map_or(id, |(_, lane)| lane)
         } else { id };
@@ -854,6 +862,9 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
+        if expedited && into.as_ref().is_some_and(Destination::detail_read) && larp_gpu::play_profile::enabled() {
+            larp_gpu::play_profile::DETAIL_STARTS.fetch_add(1, Ordering::Relaxed);
+        }
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -2125,6 +2136,25 @@ mod queue_tests {
     }
 
     #[test]
+    fn loren_priority_honours_the_byte_limit_and_weighted_turns() {
+        for (size, first) in [(1 << 20, 2), ((1 << 20) + 1, 1)] {
+            let mut lanes = test_lanes(16 << 20);
+            lanes.lanes.insert(1, Lane::new(0, 8));
+            lanes.lanes.insert(2, Lane::new(1, 8));
+            for _ in 0..2 {
+                push_read(&mut lanes, 1, 1024);
+                push_read(&mut lanes, 2, size);
+            }
+            lanes.clock[2] = 1 << 30;
+            for expected in [first, 1] {
+                let job = lanes.start().unwrap();
+                assert_eq!(job.lane, expected);
+                lanes.finish(&job, Ok(()));
+            }
+        }
+    }
+
+    #[test]
     fn stream_short_batch_respects_priority_and_the_staging_limit() {
         for (class, staging) in [(-1, 4096), (0, 256)] {
             let array = status_array_for_test(1);
@@ -2359,6 +2389,34 @@ mod queue_tests {
             Destination::Buffer(_)
         ));
         (handle, ptr)
+    }
+
+    #[test]
+    fn loren_detail_read_precedes_bulk_but_preserves_lane_order() {
+        let _one = mip_buffers();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let into = larp_gpu::mips::destination(ptr as usize, 64);
+        assert!(into.detail_read());
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(0, 8));
+        push_read(&mut lanes, 1, 1024);
+        let detail = lanes.lanes.get_mut(&2).unwrap();
+        detail.clock = 1 << 20;
+        let mut req = test_req(64, 0);
+        req.destination = ptr.cast();
+        detail.unsubmitted.push(Command::Read(req, Some(into)));
+        lanes.submit(2);
+        let mut job = lanes.start().unwrap();
+        assert_eq!(job.lane, 2);
+        larp_gpu::mips::landed(job.into.take().unwrap(), false);
+        lanes.finish(&job, Ok(()));
+        assert_eq!(lanes.weighted_due, 3);
+        let bulk = lanes.start().unwrap();
+        assert_eq!(bulk.lane, 1);
+        lanes.finish(&bulk, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        larp_gpu::mips::release(handle);
     }
 
     #[test]

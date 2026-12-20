@@ -123,6 +123,18 @@ impl Figures {
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
     }
 
+    /// Use up to 64 MiB of otherwise idle texture heap space for reuse
+    /// on small cards. Fade back to the full reserve at the target using
+    /// raw residency, independent of the effective-use heap credit.
+    pub(crate) fn mip_reserve(&self) -> u64 {
+        let spare = self.target().saturating_sub(self.used);
+        if self.budget <= 6 << 30 {
+            self.reserve() - spare.min(64 << 20)
+        } else {
+            self.reserve()
+        }
+    }
+
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
@@ -250,7 +262,7 @@ static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
 /// | 0     | 0               | 0      | 0             |
 /// | 1     | 1               | 0      | 0             |
 /// | 2     | 1               | 1      | 0             |
-/// | 3     | 2               | 1      | 0             |
+/// | 3     | 2               | 2      | 0             |
 /// | 4     | 2               | 2      | 1             |
 pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
     let far = band <= 1;
@@ -258,7 +270,9 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
         0 => 0,
         1 => u32::from(far),
         2 => u32::from(band <= 2),
-        3 => if far { 2 } else { u32::from(band == 2) },
+        // Band 1 already saturates at 0 after one drop. Reclaim the
+        // middle band's remaining level before touching nearby assets.
+        3 => if band <= 2 { MOST_TEXTURE_DROP } else { 0 },
         _ => if band <= 2 { MOST_TEXTURE_DROP } else { 1 },
     }
 }
@@ -349,11 +363,11 @@ impl Pressure {
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
-        // The card past its target raises only to CARD_OVER_MOST and holds
-        // there: much of its use is no streamed texture's (the runtime's,
-        // the title's targets and geometry), and thinning the near ones for
-        // it would leave them blurred for good. Refusals raise to the top.
-        let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
+        // Only repeated refusals can take detail from the nearest band.
+        // Under simultaneous pool and VRAM pressure hold level 3 to
+        // avoid oscillating into emergency loss of close-up detail.
+        let ceiling = if s.card_over && s.pool_milli >= 980 { 3 } else { CARD_OVER_MOST };
+        let card_pressed = s.card_over && self.level < ceiling;
         let pressed = s.refused > 0 || card_pressed;
         if pressed {
             self.calm = 0;
@@ -369,9 +383,8 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        // Above CARD_OVER_MOST (3-4), recover back toward CARD_OVER_MOST once
-        // refusals cease even if the streaming pool stays near 95-99% full.
-        if self.level > CARD_OVER_MOST {
+        // Recover near detail as soon as the refusal burst subsides.
+        if self.level > ceiling {
             self.calm += 1;
             if self.calm >= LOWER_EMERGENCY_FRAMES {
                 self.calm = 0;
@@ -761,8 +774,20 @@ mod tests {
         assert_eq!((0..=3).map(|b| adaptive_drop(0, b)).collect::<Vec<_>>(), [0, 0, 0, 0]);
         assert_eq!((0..=3).map(|b| adaptive_drop(1, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);
         assert_eq!((0..=3).map(|b| adaptive_drop(2, b)).collect::<Vec<_>>(), [1, 1, 1, 0]);
-        assert_eq!((0..=3).map(|b| adaptive_drop(3, b)).collect::<Vec<_>>(), [2, 2, 1, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(3, b)).collect::<Vec<_>>(), [2, 2, 2, 0]);
         assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 1]);
+    }
+
+    #[test]
+    fn loren_reuse_releases_headroom_at_the_target() {
+        let mut f = Figures { budget: 5152 << 20, system: 5152 << 20, used: 0 };
+        assert_eq!(f.reserve() - f.mip_reserve(), 64 << 20);
+        f.used = f.target() - (17 << 20);
+        assert_eq!(f.reserve() - f.mip_reserve(), 17 << 20);
+        f.used = f.target();
+        assert_eq!(f.mip_reserve(), f.reserve());
+        f.budget = 8 << 30;
+        assert_eq!(f.mip_reserve(), f.reserve());
     }
 
     #[test]
@@ -808,6 +833,17 @@ mod tests {
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
         assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+    }
+
+    #[test]
+    fn loren_high_pool_and_card_pressure_preserve_near_detail() {
+        let mut p = Pressure::default();
+        let hot = Sample { refused: 0, pool_milli: 985, card_over: true };
+        assert_eq!(run(&mut p, hot, 1000), [1, 2, 3]);
+        assert_eq!(adaptive_drop(p.level, 3), 0);
+        assert_eq!(adaptive_drop(p.level, 2), 2);
+        assert_eq!(run(&mut p, Sample { refused: 1, ..hot }, RAISE_FRAMES), [4]);
+        assert_eq!(run(&mut p, hot, 1000), [3]);
     }
 
     #[test]

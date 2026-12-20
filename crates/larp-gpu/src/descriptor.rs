@@ -589,12 +589,33 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    // The profile showed a long dependency chain over all 28 words.
+    // Mix the two descriptions independently in pairs. This only selects
+    // cache candidates: both lookup paths still compare the complete shape.
+    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut a = MIX ^ u64::from(shape.0);
+    let mut b = 0xD6E8_FEB8_6659_FD93u64;
+    for i in (0..14).step_by(2) {
+        let pair = |v: &[u32; 14]| u64::from(v[i]) | (u64::from(v[i + 1]) << 32);
+        a = (a ^ pair(&shape.1)).rotate_left(27).wrapping_mul(MIX);
+        b = (b ^ pair(&shape.2)).rotate_left(27).wrapping_mul(MIX);
     }
-    h
+    let h = a ^ b.rotate_left(31);
+    let h = (h ^ (h >> 32)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    h ^ (h >> 32)
+}
+
+#[test]
+fn loren_shape_hash_uses_every_word_and_the_view_kind() {
+    let mut shape = (false, [0; 14], [0; 14]);
+    let initial = shape_hash(&shape);
+    shape.0 = true;
+    assert_ne!(initial, shape_hash(&shape));
+    for i in 0..28 {
+        let mut changed = shape;
+        if i < 14 { changed.1[i] = 1 } else { changed.2[i - 14] = 1 }
+        assert_ne!(shape_hash(&shape), shape_hash(&changed));
+    }
 }
 
 /// Bits of a [`SHAPE_INDEX`] entry that hold `index + 1` (up to [`SHAPES`],

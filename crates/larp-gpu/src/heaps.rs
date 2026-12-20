@@ -93,7 +93,8 @@ fn piece_len_for(kind: Kind, size: u64) -> Option<u64> {
 
 #[cfg(test)]
 fn piece_len(size: u64) -> Option<u64> {
-    piece_len_for(Kind::Card, size)
+    // Exercise the default limit independently of the test host's GPU.
+    piece_len_for_dedicated(Kind::Card, size, 0)
 }
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
@@ -1216,6 +1217,7 @@ mod tests {
         assert_eq!(piece_len_for_dedicated(Kind::CardSlabs, 2 << 20, 6 << 30), Some(2 << 20));
         assert_eq!(piece_len_for_dedicated(Kind::CardSlabs, (2 << 20) + STEP, 6 << 30), None);
         assert_eq!(piece_len_for_dedicated(Kind::Card, 16 << 20, 6 << 30), Some(16 << 20));
+        assert_eq!(piece_len_for_dedicated(Kind::Card, (16 << 20) + 1, 6 << 30), None);
     }
 
     #[test]

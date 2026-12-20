@@ -44,7 +44,7 @@ impl Timing {
         }
     }
 
-    fn add(&self, ns: u64) {
+    pub(crate) fn add(&self, ns: u64) {
         self.count.fetch_add(1, Relaxed);
         self.total.fetch_add(ns, Relaxed);
         if ns > self.peak.load(Relaxed) {
@@ -76,6 +76,7 @@ pub(crate) static DISCARD: Timing = Timing::NEW;
 pub(crate) static PAGER_LOCK: Timing = Timing::NEW;
 pub static STAGING_BLOCKED: AtomicU64 = AtomicU64::new(0);
 pub static NORMAL_READS: AtomicU64 = AtomicU64::new(0);
+pub static DETAIL_STARTS: AtomicU64 = AtomicU64::new(0);
 pub static SHORT_STARTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static RETAINED_MIPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MAPPED_RETRIES: AtomicU64 = AtomicU64::new(0);
@@ -102,6 +103,7 @@ pub(crate) fn report() {
         budget_refused = BUDGET_REFUSED.swap(0, Relaxed), arena_refused = ROOM_REFUSED.swap(0, Relaxed),
         multi_maps_rescued = MAPS_RESCUED.swap(0, Relaxed), idle_card_bytes_released = IDLE_CARD_BYTES.swap(0, Relaxed),
         normal_priority_reads = NORMAL_READS.swap(0, Relaxed), expedited_reads = SHORT_STARTS.swap(0, Relaxed),
+        expedited_detail_reads = DETAIL_STARTS.swap(0, Relaxed),
         retained_mip_chains = RETAINED_MIPS.swap(0, Relaxed), mapped_geometry_retries = MAPPED_RETRIES.swap(0, Relaxed),
         backoff_timeouts = TIMEOUTS.swap(0, Relaxed), staging_blocked = STAGING_BLOCKED.swap(0, Relaxed),
         "streaming profile (count/total_ms/max_ms/at_least_2ms): {}", parts.join(" ")

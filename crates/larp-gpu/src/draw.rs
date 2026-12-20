@@ -2236,6 +2236,18 @@ mod joined_in_place_tests {
     use super::joined;
 
     #[test]
+    fn loren_watch_fast_path_matches_binary_search_at_boundaries() {
+        for ranges in [vec![], vec![(2, 4)], vec![(2, 4), (8, 10), (13, 20)]] {
+            for a in 0..24 {
+                for b in a..24 {
+                    let expected = ranges.iter().any(|&(lo, hi)| hi > a && lo < b);
+                    assert_eq!(super::meets(&ranges, (a, b)), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn joins_overlapping_adjacent_and_nested_ranges_in_place() {
         let mut ranges = Vec::with_capacity(16);
         ranges.extend([
@@ -2264,6 +2276,15 @@ mod joined_in_place_tests {
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
 fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
+    // Most heap watches are outside this pass's changed address range.
+    // Reject those and resolve the first span before searching the rest.
+    let Some(&(first, limit)) = joined.first() else { return false };
+    if end <= first || start >= joined[joined.len() - 1].1 {
+        return false;
+    }
+    if start < limit {
+        return true;
+    }
     // The first that ends past `start`: they are apart, so in order by
     // their ends too.
     let k = joined.partition_point(|r| r.1 <= start);

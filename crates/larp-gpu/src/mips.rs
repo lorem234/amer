@@ -408,6 +408,7 @@ struct Record {
 /// A transient buffer: the destination of one read of a handle.
 struct Buffer {
     handle: u64,
+    detail: bool,
     /// The change it was asked for; none: its bytes are dropped (a handle
     /// not known, or with no change open).
     change: Option<u64>,
@@ -580,6 +581,7 @@ impl Drop for Memory {
 /// request writes, `[from, from + len)` from its start.
 pub struct Hold {
     memory: Arc<Memory>,
+    detail: bool,
     from: usize,
     len: usize,
 }
@@ -981,6 +983,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     let memory = Memory::for_read(len as usize);
     with_mips(|m| {
         let mut check = None;
+        let mut detail = false;
         let change = match mip_record(m, handle) {
             Err(kind) => {
                 premise(kind, || format!("read_into({handle:#x}, {offset:#x}, {len:#x})"));
@@ -1020,6 +1023,9 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                         None
                     }
                     Some(c) => {
+                        // Cache the hint while the mip lock is already held.
+                        // The storage scheduler must never take it under its own lock.
+                        detail = c.first == 0 || r.shown.as_ref().is_some_and(|(old, ..)| c.first < *old);
                         c.open += 1;
                         Some(c.id)
                     }
@@ -1033,7 +1039,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
         let at = memory.at;
         m.buffers.insert(
             at as usize,
-            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
+            Buffer { handle, detail, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
         );
         BUFFERS.fetch_add(1, Relaxed);
         at
@@ -1172,6 +1178,13 @@ pub enum Destination {
     Refused,
 }
 
+impl Destination {
+    /// A full-resolution request or refinement of an already displayed mip chain.
+    pub fn detail_read(&self) -> bool {
+        matches!(self, Self::Buffer(hold) if hold.detail)
+    }
+}
+
 /// Where the storage queue writes a request's bytes, asked when the request
 /// is enqueued and kept with it to its end (`larp_hle` dstorage
 /// `enqueue_request`, `into_destination`, [`landed`]): from then on the
@@ -1190,7 +1203,7 @@ pub fn destination(at: usize, len: usize) -> Destination {
         let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
         match (before, after) {
             (Some((&a, b)), None) if end <= a + b.memory.len => {
-                Some(Destination::Buffer(Hold { memory: b.memory.clone(), from: at - a, len }))
+                Some(Destination::Buffer(Hold { memory: b.memory.clone(), detail: b.detail, from: at - a, len }))
             }
             (None, None) => Some(Destination::Title),
             _ => None,
@@ -2097,7 +2110,7 @@ impl Store {
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let eff_used = crate::cardmem::effective_used(f);
-        let asked = eff_used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let asked = eff_used.saturating_add(f.mip_reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
@@ -3580,7 +3593,7 @@ pub(crate) fn line(frames: f64) {
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,
                         heaps.saturating_sub(taken) >> 20,
-                        (f.used + f.reserve()).saturating_sub(f.target()) >> 20
+                        (crate::cardmem::effective_used(f) + f.mip_reserve()).saturating_sub(f.target()) >> 20
                     )
                 });
                 format!(
@@ -3588,7 +3601,7 @@ pub(crate) fn line(frames: f64) {
                     f.used >> 20,
                     f.target() >> 20,
                     f.budget >> 20,
-                    f.reserve() >> 20
+                    f.mip_reserve() >> 20
                 )
             });
             tracing::debug!(
