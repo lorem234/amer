@@ -371,6 +371,21 @@ extern "system" fn window_proc(
 /// workers are still running. Call only when the title is ending.
 pub fn drain_saves() {
     super::xgamesave::shutdown();
+    // TerminateProcess bypasses LLVM's normal exit handler. Only the local
+    // instrumented build links the profiling runtime. Dump once after saves.
+    #[cfg(larp_pgo_collect)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_dump() -> std::ffi::c_int;
+        }
+        static DUMP: std::sync::Once = std::sync::Once::new();
+        DUMP.call_once(|| {
+            // SAFETY: -Cprofile-generate links compiler-rt with this C ABI.
+            if unsafe { __llvm_profile_dump() } != 0 {
+                tracing::warn!("Loren training profile could not be written");
+            }
+        });
+    }
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
