@@ -67,6 +67,7 @@ impl Timing {
     }
 }
 
+pub(crate) static CONSTANT_COPIES_SAVED: AtomicU64 = AtomicU64::new(0);
 pub static QUEUE_FULL: Timing = Timing::NEW;
 pub static QUEUED: Timing = Timing::NEW;
 pub static READ: Timing = Timing::NEW;
@@ -104,6 +105,7 @@ static TITLE_QUEUE: Timing = Timing::NEW;
 static TEXTURE_QUEUE: Timing = Timing::NEW;
 pub(crate) static PROTECTED_RANGES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BIND_HINTS: AtomicU64 = AtomicU64::new(0);
+pub static BURST_STARTS: AtomicU64 = AtomicU64::new(0);
 pub static POLLED_STARTS: AtomicU64 = AtomicU64::new(0);
 pub static SHORT_STARTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static RETAINED_MIPS: AtomicU64 = AtomicU64::new(0);
@@ -133,10 +135,12 @@ pub(crate) fn report() {
     tracing::info!(
         budget_refused = BUDGET_REFUSED.swap(0, Relaxed), arena_refused = ROOM_REFUSED.swap(0, Relaxed),
         multi_maps_rescued = MAPS_RESCUED.swap(0, Relaxed), idle_card_bytes_released = IDLE_CARD_BYTES.swap(0, Relaxed),
+        constant_copies_saved = CONSTANT_COPIES_SAVED.swap(0, Relaxed),
         inflate_reused_bytes = INFLATE_REUSED_BYTES.swap(0, Relaxed),
         normal_priority_reads = NORMAL_READS.swap(0, Relaxed), expedited_reads = SHORT_STARTS.swap(0, Relaxed),
         gpu_ranges_excluded = PROTECTED_RANGES.swap(0, Relaxed),
         pipeline_bind_hints = BIND_HINTS.swap(0, Relaxed),
+        delayed_burst_reads = BURST_STARTS.swap(0, Relaxed),
         expedited_polled_title_reads = POLLED_STARTS.swap(0, Relaxed),
         retained_mip_chains = RETAINED_MIPS.swap(0, Relaxed), mapped_geometry_retries = MAPPED_RETRIES.swap(0, Relaxed),
         backoff_timeouts = TIMEOUTS.swap(0, Relaxed), staging_blocked = STAGING_BLOCKED.swap(0, Relaxed),

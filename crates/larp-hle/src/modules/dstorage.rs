@@ -512,9 +512,15 @@ const MAX_HOL_BYPASS: usize = 4;
 
 // A polled marker can block an interaction well before the last four
 // reads. Give only a small, already delayed tail a chance to catch up.
-// The same 1-in-4 bypass budget covers both kinds of tail.
 const POLLED_TAIL: usize = 32;
 const POLLED_WAIT_MS: u128 = 34;
+// A larger dependency can be stuck behind newer bulk work after a
+// large read advances its byte clock. Allow at most 16 extra small
+// reads, only with a substantial age gap. Leave two full six-worker
+// rounds of weighted starts between these extra reads.
+const BURST_WEIGHTED_STARTS: u8 = 12;
+const BURST_TAIL: usize = POLLED_TAIL + 16;
+const BURST_GAP_MS: u128 = 150;
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -868,10 +874,11 @@ impl Lanes {
         };
         // Age alone cannot buy priority for a bulk read. Only compare
         // lane heads and leave three weighted starts after each bypass.
-        let id = if self.weighted_due == 0 && self.blocked.is_none()
+        let (id, burst) = if self.weighted_due == 0 && self.blocked.is_none()
             && id == winner_id && self.lanes.len() > 1
         {
-            let class = self.lanes.get(&id)?.class;
+            let winner = self.lanes.get(&id)?;
+            let class = winner.class;
             let finish = self.lanes.iter().filter_map(|(&lane_id, lane)| {
                 let (seq, req, queued, _, kind) = lane.reads.front()?;
                 let (marker, status) = lane.statuses.front()?;
@@ -880,31 +887,42 @@ impl Lanes {
                 {
                     return None;
                 }
-                // Sequence numbers span lanes. Probe the fifth and 33rd
-                // entries directly, never scan a whole batch under the lock.
+                // Sequence numbers span lanes. Probe the boundaries directly,
+                // never scan a whole batch under the lock.
                 let before = |i| lane.reads.get(i).is_some_and(|r| r.0 < *marker);
-                if before(POLLED_TAIL) { return None; }
+                if before(BURST_TAIL) { return None; }
                 let polled = status.entry().polled.load(Ordering::Relaxed);
                 let title = polled && *kind == StreamKind::Title && req.destination_size <= 1 << 20;
                 let (rank, left) = if before(4) {
                     if !title || queued.age_ms() < POLLED_WAIT_MS {
                         return None;
                     }
-                    // Keep existing short tails first. Only the front of
-                    // the lane is eligible, never work past its marker.
-                    (3, lane.reads.partition_point(|r| r.0 < *marker))
+                    let burst = before(POLLED_TAIL);
+                    if burst {
+                        let other = winner.reads.front()?.2.instant();
+                        if req.source_size > 64 << 10 || req.destination_size > 128 << 10
+                            || other.saturating_duration_since(queued.instant()).as_millis() < BURST_GAP_MS
+                        {
+                            return None;
+                        }
+                    }
+                    // Prefer a short tail within the same priority class.
+                    (if burst { 4 } else { 3 }, lane.reads.partition_point(|r| r.0 < *marker))
                 } else {
                     let rank = if title { 0 } else if polled { 1 } else { 2 };
                     (rank, lane.reads.iter().take(4).take_while(|r| r.0 < *marker).count())
                 };
                 Some(((std::cmp::Reverse(lane.class), rank, left, *seq), lane_id))
             }).min_by_key(|&(rank, _)| rank);
-            finish.map_or(id, |(_, lane)| lane)
-        } else { id };
+            finish.map_or((id, false), |((_, rank, _, _), lane)| (lane, rank == 4))
+        } else { (id, false) };
         let expedited = id != winner_id && self.blocked.is_none();
         if expedited {
-            self.weighted_due = 3;
+            self.weighted_due = if burst { BURST_WEIGHTED_STARTS } else { 3 };
             if larp_gpu::play_profile::enabled() {
+                if burst {
+                    larp_gpu::play_profile::BURST_STARTS.fetch_add(1, Ordering::Relaxed);
+                }
                 larp_gpu::play_profile::SHORT_STARTS.fetch_add(1, Ordering::Relaxed);
             }
         } else {

@@ -1575,12 +1575,35 @@ extern "system" fn heaps(this: This, count: u32, items: *const This) {
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
     let count = if values.is_null() { 0 } else { count };
-    front(this).put_with(
-        op,
-        &[u64::from(slot) | u64::from(offset) << 32, u64::from(count)],
-        &[bytes_of(values, count as usize)],
-    );
+    let dest = u64::from(slot) | u64::from(offset) << 32;
+    let data = bytes_of(values, count as usize);
+    // A scalar or a pair fits one word. Emit the existing wire format
+    // directly, including the zero high half of an odd-sized update.
+    if let Some(word) = small_constants(data) {
+        front(this).put(op, &[dest, u64::from(count), word]);
+    } else {
+        front(this).put_with(op, &[dest, u64::from(count)], &[data]);
+    }
 }
+
+#[inline]
+fn small_constants(data: &[u8]) -> Option<u64> {
+    match data.len() {
+        4 => Some(u64::from(u32::from_le_bytes(data.try_into().unwrap()))),
+        8 => Some(u64::from_le_bytes(data.try_into().unwrap())),
+        _ => None,
+    }
+}
+
+#[test]
+fn loren_small_constants_match_blob_encoding_even_when_unaligned() {
+    let bytes = [0xaa, 0xff, 0, 0, 0x80, 1, 2, 3, 4, 0, 0, 0, 0];
+    assert_eq!(small_constants(&bytes[1..5]), Some(0x800000ff));
+    assert_eq!(small_constants(&bytes[1..9]), Some(0x04030201800000ff));
+    assert_eq!(small_constants(&bytes[1..]), None);
+    assert_eq!(small_constants(&[]), None);
+}
+
 extern "system" fn compute_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
     constants(this, COMPUTE_CONSTANTS, slot, count, values, offset);
 }
@@ -1793,6 +1816,45 @@ fn binding_tail<'a>(
     extra
 }
 
+// Finish a binding group with at most one ordinary draw or dispatch.
+// The next group starts with a fresh state lock. Commands with other
+// effects (indirect execution, mesh, barriers, uploads) use run_plain.
+#[inline]
+fn finish_binding<'a>(
+    words: &mut std::iter::Peekable<impl Iterator<Item = (u64, &'a [u64])>>,
+    calls: u64,
+) -> Option<(u64, &'a [u64])> {
+    if calls % 64 == 63 {
+        return None; // the next command needs its own abandonment check
+    }
+    words.next_if(|&(op, args)| {
+        (op == Plain::DRAW as u64 && args.len() == 4)
+            || (op == Plain::DRAW_INDEXED as u64 && args.len() == 5)
+            || (op == Plain::DISPATCH as u64 && args.len() == 3)
+    })
+}
+
+#[test]
+fn loren_binding_can_finish_one_draw_but_never_cross_a_check_or_side_effect() {
+    let indexed = Plain::DRAW_INDEXED as u64;
+    let commands = [
+        (indexed, &[8, 2, 1, (-9i32) as u64, 0][..]),
+        (Plain::DRAW as u64, &[1, 2, 3, 4][..]),
+        (Plain::DISPATCH as u64, &[5, 6, 7][..]),
+        (BARRIER, &[1, 2, 3, 4][..]),
+        (indexed, &[1, 2, 3][..]),
+    ];
+    let mut words = commands.into_iter().peekable();
+    assert_eq!(finish_binding(&mut words, 63), None);
+    assert_eq!(finish_binding(&mut words, 64).unwrap().1[3] as i32, -9);
+    assert_eq!(finish_binding(&mut words, 65), Some(commands[1]));
+    assert_eq!(finish_binding(&mut words, 66), Some(commands[2]));
+    assert_eq!(finish_binding(&mut words, 67), None);
+    assert_eq!(words.next(), Some(commands[3]));
+    assert_eq!(finish_binding(&mut words, 68), None);
+    assert_eq!(words.next(), Some(commands[4]));
+}
+
 #[test]
 fn loren_constant_bindings_ignore_padding_and_accept_empty_updates() {
     let data = [0x300000001, 3, 0x200000001, 0xffffffff00000003];
@@ -1848,11 +1910,27 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool, 
             continue;
         }
         if binding(op) {
-            with_state(list, |_, s| {
+            with_state(list, |host, s| {
                 bind(s, op, w);
                 let extra = binding_tail(&mut words, calls, |op, w| bind(s, op, w));
                 grouped += extra;
                 calls += extra;
+                if let Some((op, args)) = finish_binding(&mut words, calls) {
+                    calls += 1;
+                    grouped += 1;
+                    if op == Plain::DISPATCH as u64 {
+                        super::count_dispatch();
+                        s.dispatch(host, args[0] as u32, args[1] as u32, args[2] as u32, false);
+                    } else {
+                        super::count_draw();
+                        if op == Plain::DRAW as u64 {
+                            s.draw(host, args[0] as u32, args[1] as u32, args[2] as u32, args[3] as u32);
+                        } else {
+                            s.draw_indexed(host, args[0] as u32, args[1] as u32, args[2] as u32,
+                                args[3] as i32, args[4] as u32);
+                        }
+                    }
+                }
             });
             continue;
         }

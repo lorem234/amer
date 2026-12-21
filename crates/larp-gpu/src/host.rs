@@ -5333,8 +5333,71 @@ struct CardConstants {
     buffer: ID3D12Resource,
     cap: u64,
     used: u64,
-    uav_epoch: u64,
-    uav_done: Vec<usize>,
+    copies: ConstantCopies,
+}
+
+// Different shader stages may bind the same unaligned byte range.
+// One snapshot per source replaces the old list of source barriers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConstantSource {
+    resource: usize,
+    shadow: usize,
+    address: u64,
+    offset: u64,
+    len: u64,
+}
+
+#[derive(Default)]
+struct ConstantCopies {
+    epoch: u64,
+    sources: Vec<(ConstantSource, u64)>,
+}
+
+impl ConstantCopies {
+    fn find(&mut self, epoch: u64, source: ConstantSource) -> Option<u64> {
+        if self.epoch != epoch {
+            self.sources.clear();
+            self.epoch = epoch;
+        }
+        self.sources.iter().find(|(key, _)| *key == source).map(|&(_, at)| at)
+    }
+
+    // True on the first copy from this resource in the current bind.
+    fn record(&mut self, source: ConstantSource, at: u64) -> bool {
+        if let Some(entry) = self.sources.iter_mut().find(|(key, _)| key.resource == source.resource) {
+            *entry = (source, at);
+            false
+        } else {
+            self.sources.push((source, at));
+            true
+        }
+    }
+}
+
+#[test]
+fn loren_constant_copies_require_same_bind_buffer_and_exact_source() {
+    let mut copies = ConstantCopies::default();
+    let a = ConstantSource { resource: 1, shadow: 7, address: 2048, offset: 16, len: 256 };
+    assert_eq!(copies.find(17, a), None);
+    assert!(copies.record(a, 512));
+    assert_eq!(copies.find(17, a), Some(512));
+    for other in [
+        ConstantSource { resource: 2, ..a }, ConstantSource { shadow: 8, ..a },
+        ConstantSource { address: 4096, ..a }, ConstantSource { offset: 32, ..a },
+        ConstantSource { len: 128, ..a },
+    ] {
+        assert_eq!(copies.find(17, other), None);
+    }
+    assert!(!copies.record(ConstantSource { len: 128, ..a }, 768));
+    assert_eq!(copies.find(17, a), None);
+    assert!(copies.record(ConstantSource { resource: 2, ..a }, 1024));
+    assert_eq!(copies.sources.len(), 2);
+    assert_eq!(copies.find(18, a), None);
+    assert!(copies.record(a, 0));
+    assert_eq!(copies.find(18, a), Some(0));
+    copies.sources.clear(); // destination buffer rotated
+    assert_eq!(copies.find(18, a), None);
+    assert!(copies.record(a, 0));
 }
 
 /// Pooled `HostList::card_constants` buffers (`64 KiB` default, capped at
@@ -14767,9 +14830,22 @@ impl HostList {
         if c.is_none() {
             let cap = if room <= CARD_CONST_FIRST { CARD_CONST_FIRST } else { CARD_CONST_LARGE };
             let buffer = take_card_const(host, cap)?;
-            *c = Some(CardConstants { buffer, cap, used: 0, uav_epoch: epoch, uav_done: Vec::with_capacity(4) });
+            *c = Some(CardConstants { buffer, cap, used: 0, copies: ConstantCopies::default() });
         }
         let cc = c.as_mut()?;
+        let source = ConstantSource {
+            resource: shadow.buffer.as_raw() as usize,
+            shadow: std::ptr::from_ref(shadow) as usize,
+            address, offset, len,
+        };
+        // Look before growing the destination. The first copy already
+        // recorded both barriers and the queue read for this exact range.
+        if let Some(at) = cc.copies.find(epoch, source) {
+            if crate::play_profile::enabled() {
+                crate::play_profile::CONSTANT_COPIES_SAVED.fetch_add(1, Ordering::Relaxed);
+            }
+            return Some((cc.buffer.clone(), at));
+        }
         if cc.used + room > cc.cap {
             if cc.cap < CARD_CONST_LARGE && room <= CARD_CONST_LARGE {
                 let bigger = take_card_const(host, CARD_CONST_LARGE)?;
@@ -14777,21 +14853,14 @@ impl HostList {
                 self.deferred().hold_upload(old, cc.cap);
                 cc.cap = CARD_CONST_LARGE;
                 cc.used = 0;
+                cc.copies.sources.clear();
             } else {
                 return None;
             }
         }
-        if cc.uav_epoch != epoch {
-            cc.uav_epoch = epoch;
-            cc.uav_done.clear();
-        }
         let at = cc.used;
         cc.used += room;
-        let src_ptr = shadow.buffer.as_raw() as usize;
-        let need_src_barrier = !cc.uav_done.contains(&src_ptr);
-        if need_src_barrier {
-            cc.uav_done.push(src_ptr);
-        }
+        let need_src_barrier = cc.copies.record(source, at);
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above). `cc.buffer` is bump-allocated so `[at, at + len)`
         // never overlaps any previously-copied constant view, allowing Enhanced

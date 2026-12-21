@@ -82,10 +82,12 @@ impl Controller {
         let waits = std::mem::take(&mut self.waits);
         let wait_ms = std::mem::take(&mut self.wait_us) as f64 / 1000.0 / frames.max(1.0);
         let Some(busy) = busy else { return self.recover() };
-        if !fps.is_finite() || fps < 8.0 || !(25.0..96.0).contains(&busy) {
+        if !frames.is_finite() || frames < 1.0 || !fps.is_finite() || fps < 8.0
+            || !busy.is_finite() || !(25.0..=100.0).contains(&busy)
+        {
             return self.recover();
         }
-        if !room {
+        if !room || busy >= 97.0 {
             // Pressure always closes the queue. Do not restart a three
             // second cooldown on every sample with no room. Two fresh
             // blocked samples are still required once headroom returns.
@@ -103,7 +105,15 @@ impl Controller {
             // fence is regularly blocking the simulation.
             fps >= 29.5 || (busy >= 90.0 && wait_ms >= 4.0)
         } else {
-            fps < 29.0 && busy < 93.0 && wait_ms >= 2.0 && f64::from(waits) >= frames * 0.2
+            // At 93–97% busy a long pre-tick wait can still leave the CPU
+            // starting late. Demand sustained fence cost on at least 1/3 of
+            // ticks, not one outlier or a single low-FPS sample. The older
+            // fence remains mandatory and pressure can close the window.
+            if busy >= 93.0 {
+                fps < 28.5 && wait_ms >= 5.0 && f64::from(waits) * 3.0 >= frames
+            } else {
+                fps < 29.0 && wait_ms >= 2.0 && f64::from(waits) >= frames * 0.2
+            }
         };
         self.streak = if change { self.streak + 1 } else { 0 };
         if self.streak >= 2 {
@@ -126,6 +136,36 @@ mod tests {
             c.wait(15_000);
         }
         c.second(20.0, 20.0, Some(76.0), true);
+    }
+
+    #[test]
+    fn loren_sustained_waits_can_overlap_at_high_load_and_back_off() {
+        let mut c = Controller::NEW;
+        let sample = |c: &mut Controller, busy, fps, count| {
+            for _ in 0..count { c.wait(16_500); }
+            c.second(24.0, fps, Some(busy), true);
+        };
+        for _ in 0..3 {
+            sample(&mut c, 95.0, 24.0, 7);
+            assert_eq!(c.depth(), 1);
+        }
+        sample(&mut c, 95.0, 24.0, 14);
+        assert_eq!(c.depth(), 1);
+        sample(&mut c, 95.0, 24.0, 14);
+        assert_eq!(c.target(107, Some(101)), 101);
+        sample(&mut c, 95.0, 24.0, 0);
+        assert_eq!(c.depth(), 2);
+        sample(&mut c, 97.0, 24.0, 13);
+        assert_eq!(c.depth(), 1);
+        for _ in 0..2 { sample(&mut c, 96.0, 29.0, 14); }
+        assert_eq!(c.depth(), 1);
+        for _ in 0..2 { sample(&mut c, 96.0, 24.0, 14); }
+        assert_eq!(c.depth(), 2);
+        // Waiting even on the older fence means the GPU cannot keep up.
+        for _ in 0..2 { sample(&mut c, 96.0, 24.0, 14); }
+        assert_eq!(c.depth(), 1);
+        for _ in 0..2 { sample(&mut c, 95.0, 24.0, 14); }
+        assert_eq!(c.depth(), 1);
     }
 
     #[test]

@@ -126,3 +126,19 @@ fn loren_delayed_polled_work_catches_up_without_stalling_bulk() {
     // The first read in this batch is outside the eligible tail.
     assert_eq!(polled_burst(33, 2 << 20, 100, true).0, 38);
 }
+
+#[test]
+fn loren_burst_only_helps_older_polled_dependencies() {
+    // Same byte clocks, lengths and workers. A 100 ms gap uses the
+    // original weighted path. A 250 ms gap qualifies for catch-up.
+    let (normal, bulk) = polled_burst(48, 8 << 20, 100, true);
+    let (earlier, textures) = polled_burst(48, 8 << 20, 250, true);
+    println!("marker rounds {normal} -> {earlier}, mean texture round {:.2} -> {:.2}",
+        bulk as f64 / 384., textures as f64 / 384.);
+    // 16 early reads spaced 13 starts apart, then the existing
+    // 1-in-4 tail. The last read starts at 16*13 + 31*4 + 1.
+    assert_eq!((normal, earlier), (72, 56));
+    assert!(textures * 100 < bulk * 113);
+    assert_eq!(polled_burst(48, 8 << 20, 250, false), (normal, bulk));
+    assert_eq!(polled_burst(49, 8 << 20, 250, true).0, 73);
+}
