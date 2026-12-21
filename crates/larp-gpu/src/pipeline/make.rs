@@ -1458,6 +1458,67 @@ pub(super) fn hint_binding(p: &Arc<Pending>) {
 const IN_PLAY_PREWARM_MAX: u64 = 512;
 static IN_PLAY_PREWARM_MARKED: AtomicU64 = AtomicU64::new(0);
 
+// First use of a mesh pipeline can block multiple translation workers
+// while the driver recreates it, even with a blob. During a normal launch,
+// consider only the last one or two unused graphics states in families
+// with at least three states actually drawn. The family is a prediction,
+// never a cache key: each PSO still uses its own full state and blob.
+const MESH_LOOKAHEAD: u64 = 256;
+
+#[derive(Default)]
+struct MeshHistory {
+    seen: std::collections::HashSet<*const Pending>,
+    // The shared catalog owns each Pending and its shaders for the run.
+    families: HashMap<(*const Shader, *const Shader), (usize, Vec<Arc<Pending>>)>,
+}
+
+impl MeshHistory {
+    fn note(&mut self, p: &Arc<Pending>, drawn: impl FnOnce(&str) -> bool) {
+        let (mesh, pixel) = match p.shaders.as_slice() {
+            [m, f] if m.stage == "mesh" && f.stage == "pixel" => (m, Arc::as_ptr(f)),
+            [m] if m.stage == "mesh" => (m, std::ptr::null()),
+            _ => return,
+        };
+        if p.base.is_some() || !self.seen.insert(Arc::as_ptr(p)) { return; }
+        let (used, rest) = self.families.entry((Arc::as_ptr(mesh), pixel)).or_default();
+        if drawn(p.key()) {
+            *used += 1;
+        } else if rest.len() < 3 {
+            // Three unseen states disqualify this family.
+            rest.push(p.clone());
+        }
+    }
+
+    fn candidates(self) -> Vec<(usize, Arc<Pending>)> {
+        let mut choices: Vec<_> = self.families.into_values()
+            .filter(|(used, rest)| *used >= 3 && rest.len() <= 2)
+            .flat_map(|(used, rest)| rest.into_iter().map(move |p| (used, p)))
+            .collect();
+        choices.sort_unstable_by(|(a, p), (b, q)| b.cmp(a).then_with(|| p.key().cmp(q.key())));
+        choices
+    }
+
+    fn queue_cached(self) -> u64 {
+        let marked = AtomicU64::new(0);
+        for (_, p) in self.candidates() {
+            if marked.load(Ordering::Relaxed) >= MESH_LOOKAHEAD || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+                break;
+            }
+            if p.made.get().is_some() || p.world.load(Ordering::Relaxed)
+                || super::skipped_shader(&p.shaders).is_some()
+                || !super::manifest::expected(p.key()).as_deref().is_some_and(super::blobs::on_disk)
+            {
+                continue;
+            }
+            // Recheck against release_if_unasked under the normal queue
+            // lock. A catalog worker may have released this PSO already.
+            mark_prewarm(&p, &marked, MESH_LOOKAHEAD);
+            if p.world.load(Ordering::Relaxed) { queue(&p); }
+        }
+        marked.load(Ordering::Relaxed)
+    }
+}
+
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
 /// load: opt-in, only when it is `1`.
 fn parse_keep_world_load(value: Option<&str>) -> bool {
@@ -1524,12 +1585,15 @@ fn listed() {
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
+        let mut mesh = (crate::play_profile::enabled() && keep_world_load() && keep_drawn_pipelines_enabled()
+            && !keep_graphics_pipelines()).then(MeshHistory::default);
         let [mut queued, mut variants] = [0u64; 2];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
+            if let Some(history) = mesh.as_mut() { history.note(&p, drawn_before); }
             queue(&p);
             queued += 1;
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
@@ -1553,6 +1617,7 @@ fn listed() {
             }
             p
         }));
+        let cached_mesh_variants = mesh.map_or(0, MeshHistory::queue_cached);
         let (without_shader, catalog_bytes, catalog_mapped) = match read {
             Some(Ok(read)) => {
                 let n = read.without_shader;
@@ -1574,6 +1639,7 @@ fn listed() {
             listed = queued + without_shader,
             queued,
             quad_mask_variants = variants,
+            cached_mesh_variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             peak_private_mib = peak_private >> 20,
@@ -2922,6 +2988,29 @@ mod tests {
             pruned: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    #[test]
+    fn loren_mesh_history_requires_distinct_drawn_states_and_few_unknowns() {
+        let mesh = pending("mesh", "a").shaders[0].clone();
+        let pixel = pending("pixel", "b").shaders[0].clone();
+        let make = |n: usize| Arc::new(Pending::new_described(
+            vec![mesh.clone(), pixel.clone()], None, &n.to_string(),
+        ));
+        let entries: Vec<_> = (0..6).map(make).collect();
+        for (used, unseen, expected) in [(2, 1, 0), (3, 1, 1), (3, 2, 2), (3, 3, 0)] {
+            let mut history = MeshHistory::default();
+            for (i, p) in entries.iter().take(used + unseen).enumerate() {
+                history.note(p, |_| i < used);
+                history.note(p, |_| panic!("duplicate catalog entry"));
+            }
+            history.note(&pending("vertex", "a"), |_| panic!("not a mesh"));
+            let picks = history.candidates();
+            assert_eq!(picks.len(), expected);
+            for (_, chosen) in picks {
+                assert!(entries[used..used + unseen].iter().any(|p| Arc::ptr_eq(p, &chosen)));
+            }
+        }
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {

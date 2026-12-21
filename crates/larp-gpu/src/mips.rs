@@ -2326,7 +2326,10 @@ pub(crate) fn kept_bytes() -> u64 {
 /// at times. Its exchanges are queued as a storage worker's are
 /// ([`exchange`]); a storage worker's keep looks too (`Store::keep`).
 pub(crate) fn submission() {
-    let compaction = COMPACT_LOOKS.fetch_add(1, Relaxed) % COMPACT_EVERY == 0;
+    // Reuse the pressure tick's sample. Only the background worker may
+    // scan heaps or relocate textures, with the usual byte and retry caps.
+    let interval = if crate::cardmem::reclaiming() { COMPACT_EVERY / 2 } else { COMPACT_EVERY };
+    let compaction = COMPACT_LOOKS.fetch_add(1, Relaxed).is_multiple_of(interval);
     {
         let mut due = COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner());
         due.0 = true;
@@ -2557,14 +2560,21 @@ fn compact(m: &mut Mips) -> Option<Vec<Group>> {
     };
     // The heaps of one texture each are full: what is taken in the pools.
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
-    if !crate::texheap::compaction_hysteresis(pooled, taken, crate::texheap::block(), crate::cardmem::over_target()) {
+    if !crate::texheap::compaction_hysteresis(pooled, taken, crate::texheap::block(), crate::cardmem::reclaiming() || crate::cardmem::over_target()) {
         return None;
     }
     let (sparse, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
     if sparse.is_empty() || free == 0 {
         return None;
     }
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    // Avoid a linear search of up to 64 heaps per slot while holding
+    // the same mutex used to publish incoming textures.
+    let ranks = (sparse.len() > 8).then(|| sparse.iter().copied().enumerate()
+        .map(|(i, h)| (h, i)).collect::<HashMap<_, _>>());
+    let rank = |heap: u64| match &ranks {
+        Some(index) => index.get(&heap).copied(),
+        None => sparse.iter().position(|&h| h == heap),
+    };
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
     let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());

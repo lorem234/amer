@@ -1846,7 +1846,8 @@ fn binding_tail<'a>(
 
 // Finish a binding group with at most one ordinary draw or dispatch.
 // The next group starts with a fresh state lock. Commands with other
-// effects (indirect execution, mesh, barriers, uploads) use run_plain.
+// effects (indirect execution, unusual mesh dimensions, barriers and
+// uploads) still use their original handlers, including diagnostics.
 #[inline]
 fn finish_binding<'a>(
     words: &mut std::iter::Peekable<impl Iterator<Item = (u64, &'a [u64])>>,
@@ -1859,7 +1860,25 @@ fn finish_binding<'a>(
         (op == Plain::DRAW as u64 && args.len() == 4)
             || (op == Plain::DRAW_INDEXED as u64 && args.len() == 5)
             || (op == Plain::DISPATCH as u64 && args.len() == 3)
+            || (op == Plain::DISPATCH_MESH as u64 && matches!(args, [_, 1, 1]))
+            || (op == Plain::DISPATCH_MESH_X as u64 && matches!(args, [_, _, 0, _]))
     })
+}
+
+#[test]
+fn loren_group_finishes_only_direct_one_dimensional_mesh_draws() {
+    let mesh = Plain::DISPATCH_MESH as u64;
+    let ext = Plain::DISPATCH_MESH_X as u64;
+    let ops = [(mesh, &[64, 1, 1][..]), (ext, &[128, 1, 0, 3][..])];
+    let mut words = ops.into_iter().peekable();
+    assert_eq!(finish_binding(&mut words, 63), None);
+    assert_eq!(finish_binding(&mut words, 64), Some(ops[0]));
+    assert_eq!(finish_binding(&mut words, 65), Some(ops[1]));
+    for cmd in [(mesh, &[8, 2, 1][..]), (ext, &[9, 1, 123, 0][..]), (mesh, &[4][..])] {
+        let mut words = [cmd].into_iter().peekable();
+        assert_eq!(finish_binding(&mut words, 5), None);
+        assert_eq!(words.next(), Some(cmd));
+    }
 }
 
 #[test]
@@ -1955,9 +1974,18 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool, 
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if binding(op) {
+        // A pipeline begins a fresh group. Keep its first-bind bookkeeping
+        // outside the state lock, just like list::set_pipeline, and always
+        // reset the quad mask even if the pipeline pointer did not change.
+        let pipeline = op == Plain::SET_PIPELINE as u64;
+        if pipeline || binding(op) {
+            if pipeline { crate::pipeline::bound(w[0] as This); }
             with_state(list, |host, s| {
-                bind(host, s, op, w);
+                if pipeline {
+                    s.set_pipeline(w[0] as This);
+                } else {
+                    bind(host, s, op, w);
+                }
                 let extra = binding_tail(&mut words, calls, |op, w| bind(host, s, op, w));
                 grouped += extra;
                 calls += extra;
@@ -1971,6 +1999,8 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool, 
                         super::count_draw();
                         if op == Plain::DRAW as u64 {
                             s.draw(host, args[0] as u32, args[1] as u32, args[2] as u32, args[3] as u32);
+                        } else if op == Plain::DISPATCH_MESH as u64 || op == Plain::DISPATCH_MESH_X as u64 {
+                            s.dispatch_mesh(host, args[0] as u32);
                         } else {
                             s.draw_indexed(host, args[0] as u32, args[1] as u32, args[2] as u32,
                                 args[3] as i32, args[4] as u32);

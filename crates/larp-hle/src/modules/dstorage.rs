@@ -515,12 +515,13 @@ const MAX_HOL_BYPASS: usize = 4;
 const POLLED_TAIL: usize = 32;
 const POLLED_WAIT_MS: u128 = 34;
 // A larger dependency can be stuck behind newer bulk work after a
-// large read advances its byte clock. Allow at most 16 extra small
-// reads, only with a substantial age gap. Leave two full six-worker
-// rounds of weighted starts between these extra reads.
-const BURST_WEIGHTED_STARTS: u8 = 12;
-const BURST_TAIL: usize = POLLED_TAIL + 16;
-const BURST_GAP_MS: u128 = 150;
+// large read advances its byte clock. Polls on title streams can be
+// synchronous dependencies. After three frames of relative delay let
+// a small read catch up, then reserve a full six-worker round for normal
+// weighted service. Large bulk batches still cannot jump the queue.
+const BURST_WEIGHTED_STARTS: u8 = 6;
+const BURST_TAIL: usize = POLLED_TAIL * 3;
+const BURST_GAP_MS: u128 = 100;
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -721,10 +722,16 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// Keep four of six workers in the background even under sustained load.
-/// Hysteresis avoids toggling priority on every small burst of reads.
+/// Keep two workers in the background even during a long queue. The second
+/// pair only competes with rendering after roughly two missed 30 Hz frames,
+/// then falls back before the primary pair. No worker goes above normal.
 fn normal_priority(index: usize, normal: bool, age_ms: u128) -> bool {
-    index < 2 && age_ms >= if normal { 2 } else { 8 }
+    let (raise, lower) = match index {
+        0 | 1 => (8, 2),
+        2 | 3 => (68, 17),
+        _ => return false,
+    };
+    age_ms >= if normal { lower } else { raise }
 }
 
 fn set_storage_priority(normal: bool) -> bool {
@@ -748,13 +755,16 @@ fn work(scheduler: &'static Scheduler, index: usize) {
             continue;
         };
         drop(lanes);
-        if index < 2 {
+        if index < 2 || (profile && index < 4) {
             let wanted = normal_priority(index, normal, job.queued.age_ms());
             if wanted != normal && set_storage_priority(wanted) {
                 normal = wanted;
             }
             if normal && profile {
                 larp_gpu::play_profile::NORMAL_READS.fetch_add(1, Ordering::Relaxed);
+                if index >= 2 {
+                    larp_gpu::play_profile::BACKLOG_READS.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         stats::started(job.queued);
@@ -1030,10 +1040,15 @@ struct ReadBatch {
     through: u64,
     start: u64,
     end: u64,
-    bytes: OnceLock<Option<Arc<Vec<u8>>>>,
+    started: AtomicBool,
+    bytes: OnceLock<Arc<Vec<u8>>>,
 }
 
 impl ReadBatch {
+    fn new(through: u64, start: u64, end: u64) -> Self {
+        Self { through, start, end, started: AtomicBool::new(false), bytes: OnceLock::new() }
+    }
+
     fn read(&self, request: &Request) -> Option<SourceBytes> {
         let from = request.offset.checked_sub(self.start)?;
         let to = from.checked_add(u64::from(request.source_size))?;
@@ -1042,18 +1057,24 @@ impl ReadBatch {
         // until completion. All members of the batch name this same file.
         let file = &unsafe { &*request.file_source()? }.state;
         if self.end > file.length? { return None; }
-        let mut leader = false;
-        let data = self.bytes.get_or_init(|| {
-            leader = true;
+        // get_or_init parked other storage workers behind one file read.
+        // Consume a completed span immediately. If another worker is doing
+        // I/O, keep working via the ordinary individual read instead.
+        let data = if let Some(data) = self.bytes.get() {
+            if larp_gpu::play_profile::enabled() {
+                larp_gpu::play_profile::JOINED_READS.fetch_add(1, Ordering::Relaxed);
+            }
+            data
+        } else if !self.started.swap(true, Ordering::Relaxed) {
             let mut buf = vec![0; (self.end - self.start) as usize];
-            // A failed combined read cannot fail any individual request.
-            // Retry only its own span through the ordinary error path.
             stats::timed(Phase::Read, || read_handle(file, &mut buf, self.start)).ok()?;
-            Some(Arc::new(buf))
-        }).as_ref()?;
-        if !leader && larp_gpu::play_profile::enabled() {
-            larp_gpu::play_profile::JOINED_READS.fetch_add(1, Ordering::Relaxed);
-        }
+            self.bytes.get_or_init(|| Arc::new(buf))
+        } else {
+            if larp_gpu::play_profile::enabled() {
+                larp_gpu::play_profile::BUSY_READS.fetch_add(1, Ordering::Relaxed);
+            }
+            return None;
+        };
         Some(SourceBytes::Joined(data.clone(), from as usize..to as usize))
     }
 }
@@ -1088,7 +1109,7 @@ impl Lane {
             through = *next;
         }
         if through == seq { return None; }
-        let run = Arc::new(ReadBatch { through, start, end, bytes: OnceLock::new() });
+        let run = Arc::new(ReadBatch::new(through, start, end));
         self.batch = Some(run.clone());
         Some(run)
     }
@@ -1624,11 +1645,33 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     inflate_zlib(source, out).map_err(|_| INVALID_DATA)
 }
 
+thread_local! {
+    static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
+        std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+}
+
+// Cache misses have the entire input and a private, bounded output. Finish
+// avoids saving a sliding window for a continuation that will never run.
+// Never expose a partial write: the original path replays failed streams
+// into their real destination with its existing recovery and notification.
+fn inflate_block(source: &[u8], data: &mut Vec<u8>, limit: usize) -> Option<()> {
+    data.clear();
+    let room = data.spare_capacity_mut().get_mut(..limit)?;
+    let written = stats::timed(Phase::Inflate, || INFLATE.with_borrow_mut(|state| {
+        state.reset(true);
+        match state.decompress_uninit(source, room, zlib_rs::InflateFlush::Finish) {
+            Ok(zlib_rs::Status::StreamEnd) => usize::try_from(state.total_out()).ok(),
+            _ => None,
+        }
+    }))?;
+    if written > limit { return None; }
+    // SAFETY: the successful stream wrote exactly total_out bytes starting
+    // at offset zero in the capacity checked above. The rest stays spare.
+    unsafe { data.set_len(written); }
+    Some(())
+}
+
 fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
-    thread_local! {
-        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
-            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
-    }
     INFLATE.with_borrow_mut(|state| {
         state.reset(true);
         // `Inflate::decompress` cannot distinguish a valid empty stream from
@@ -2279,6 +2322,11 @@ mod queue_tests {
             assert_eq!(normal_priority(index, true, 3), index < 2);
             assert!(!normal_priority(index, false, 7));
             assert!(!normal_priority(index, true, 1));
+            assert_eq!(normal_priority(index, false, 67), index < 2);
+            assert_eq!(normal_priority(index, false, 68), index < 4);
+            assert_eq!(normal_priority(index, true, 17), index < 4);
+            assert_eq!(normal_priority(index, true, 16), index < 2);
+            assert_eq!(normal_priority(index, true, 5000), index < 4);
         }
     }
 
@@ -2362,6 +2410,41 @@ mod queue_tests {
         lanes.finish(&before, Ok(()));
         assert!(is_complete(array, 0));
         release(array);
+    }
+
+    #[test]
+    fn loren_delayed_poll_can_make_progress_without_starving_another_lane() {
+        for (count, age, first) in [(64, 160, 2), (64, 60, 1), (BURST_TAIL + 1, 160, 1)] {
+            let array = status_array_for_test(1);
+            let mut lanes = test_lanes(16 << 20);
+            let mut title = Lane::new(0, 128);
+            for _ in 0..count {
+                title.unsubmitted.push(Command::Read(test_req(128, 0), None, StreamKind::Title));
+            }
+            title.unsubmitted.push(test_status(array, 0));
+            lanes.lanes.insert(2, title);
+            lanes.submit(2);
+            let lane = lanes.lanes.get_mut(&2).unwrap();
+            lane.clock = 1 << 20;
+            lanes.lanes.insert(1, Lane::new(0, 16));
+            for _ in 0..=BURST_WEIGHTED_STARTS { push_read(&mut lanes, 1, 128); }
+            let old = Stamp::aged(age);
+            for item in &mut lanes.lanes.get_mut(&2).unwrap().reads { item.2 = old; }
+            assert!(!is_complete(array, 0));
+            let job = lanes.start().unwrap();
+            assert_eq!(job.lane, first);
+            lanes.finish(&job, Ok(()));
+            if first == 2 {
+                for _ in 0..BURST_WEIGHTED_STARTS {
+                    let job = lanes.start().unwrap();
+                    assert_eq!(job.lane, 1);
+                    lanes.finish(&job, Ok(()));
+                }
+            }
+            while let Some(job) = lanes.start() { lanes.finish(&job, Ok(())); }
+            assert!(is_complete(array, 0));
+            release(array);
+        }
     }
 
     #[test]
@@ -2809,13 +2892,21 @@ mod queue_tests {
         }
         assert!(lane.batch.is_none());
         assert_eq!(&*first.read(&requests[2]).unwrap(), b"abcd");
-        let held = first.bytes.get().unwrap().as_ref().unwrap();
+        let held = first.bytes.get().unwrap();
+        // An unfinished leader cannot hold up another worker or expose a
+        // partial block. Later requests may use the published data.
+        let busy = ReadBatch::new(3, 0, 22);
+        busy.started.store(true, Ordering::Relaxed);
+        assert!(busy.read(&requests[1]).is_none());
+        assert_eq!(&*read_file_bytes(&requests[1]).unwrap(), b"5678");
+        busy.bytes.set(held.clone()).unwrap();
+        assert_eq!(&*busy.read(&requests[1]).unwrap(), b"5678");
         for (q, expected) in requests.iter().zip([b"1234", b"5678", b"abcd", b"efgh"]) {
             let bytes = first.read(q).unwrap();
             assert_eq!(&*bytes, expected);
             assert_eq!(bytes.as_ptr(), held[q.offset as usize..].as_ptr());
         }
-        let short = ReadBatch { end: 23, start: 0, through: 3, bytes: OnceLock::new() };
+        let short = ReadBatch::new(3, 0, 23);
         assert!(short.read(&r).is_none());
         assert_eq!(&*read_file_bytes(&r).unwrap(), b"1234");
         assert!(first.read(&Request { offset: u64::MAX, ..r }).is_none());

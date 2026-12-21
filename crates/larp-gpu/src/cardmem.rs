@@ -43,7 +43,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -402,6 +402,34 @@ impl Pressure {
 
 /// [`Pressure::level`], read at every band.
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
+// The process budget can run out while the title pool has no refusals.
+// Reclaim empty heaps and compact fragmented pools first. Do not change
+// the player's detail level, the title's pool size or a manual budget.
+static RECLAIM: AtomicBool = AtomicBool::new(false);
+
+fn reclaim_next(active: bool, f: Figures) -> bool {
+    let headroom = f.budget.saturating_sub(f.used);
+    f.budget > 0 && f.budget <= 6 << 30
+        && if active { headroom < 224 << 20 } else { headroom <= 96 << 20 }
+}
+
+pub(crate) fn reclaiming() -> bool {
+    RECLAIM.load(Relaxed)
+}
+
+#[test]
+fn loren_reclaim_uses_real_headroom_and_does_not_flap_at_the_threshold() {
+    let budget = 5152 << 20;
+    let sample = |left: u64| Figures { used: budget - (left << 20), budget, system: budget };
+    assert!(!reclaim_next(false, sample(97)));
+    assert!(reclaim_next(false, sample(96)));
+    assert!(reclaim_next(true, sample(223)));
+    assert!(!reclaim_next(true, sample(224)));
+    assert!(reclaim_next(false, Figures { used: budget + 1, ..sample(0) }));
+    assert!(!reclaim_next(true, Figures { budget: 0, ..sample(0) }));
+    assert!(!reclaim_next(true, Figures { budget: 8 << 30, used: 8 << 30, ..sample(0) }));
+}
+
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
@@ -423,6 +451,11 @@ pub(crate) fn pressure_tick(frame: u64) {
     // One coherent frame sample. Computing effective use also queries
     // D3D12MA and reads every host pool: do not repeat it for the pager.
     let usage = figures().map(|f| (f, effective_used(f)));
+    if crate::play_profile::enabled() {
+        let active = reclaiming();
+        let next = usage.is_some_and(|(f, _)| reclaim_next(active, f));
+        if next != active { RECLAIM.store(next, Relaxed); }
+    }
     let card_over = usage.is_some_and(|(f, used)| used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {

@@ -99,11 +99,11 @@ fn decode_buffer(size: usize) -> Vec<u8> {
             if larp_gpu::play_profile::enabled() {
                 larp_gpu::play_profile::INFLATE_REUSED_BYTES.fetch_add(bytes.len() as u64, Relaxed);
             }
-            bytes.resize(size, 0);
+            bytes.clear();
             return bytes;
         }
     }
-    vec![0; size]
+    Vec::with_capacity(size)
 }
 
 fn budget_mb(ram: Option<u64>) -> usize {
@@ -248,10 +248,9 @@ fn serve_inner(request: &Request, limit: usize, batch: Option<&Arc<super::ReadBa
         // fails, with no reliable byte count. Replay the *same* source in
         // into_destination so the title sees those writes and the GPU is
         // notified. Only that path retries the archive and reports failures.
-        let Ok(n) = super::inflate(&compressed, &mut data) else {
+        if super::inflate_block(&compressed, &mut data, size as usize).is_none() {
             return Ok(Entry::Replay(compressed));
-        };
-        data.truncate(n);
+        }
 
         let decoded = Arc::new(data);
         bucket
@@ -529,9 +528,8 @@ pub(super) mod tests {
                 for i in 0..rounds {
                     let key = Key { size: size as u32, ..key((run * rounds + i) as u64) };
                     let mut data = decode_buffer(size);
-                    let n = super::super::inflate(black_box(&compressed), &mut data).unwrap();
-                    assert_eq!(n, size);
-                    data.truncate(n);
+                    super::super::inflate_block(black_box(&compressed), &mut data, size).unwrap();
+                    assert_eq!(data.len(), size);
                     black_box(&data);
                     cache.insert(key, Arc::new(data), size * 16);
                 }
@@ -567,13 +565,31 @@ pub(super) mod tests {
         let (req, _) = memory_request(&input, 65536);
         recycle(Arc::new(vec![0x7e; 65536]));
         let mut data = decode_buffer(65536);
-        let n = super::super::inflate(&input, &mut data).unwrap();
-        data.truncate(n);
+        super::super::inflate_block(&input, &mut data, 65536).unwrap();
         let mut out = vec![0xa5; 65536];
         let n = Entry::Decoded(Arc::new(data)).fill(&req, &mut out).unwrap();
         assert_eq!(n, 4096);
         assert!(out[..n].iter().all(|&b| b == 0x33));
         assert!(out[n..].iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn loren_block_requires_complete_checksum_and_preserves_output_limit() {
+        // A spare can contain unrelated data. Only a verified prefix can
+        // become a cache hit, including after an unsuccessful attempt.
+        let mut data = vec![0x6b; 65536];
+        for size in [0, 1, 4095, 16384, 65536] {
+            let mut input = compressed(size);
+            super::super::inflate_block(&input, &mut data, 65536).unwrap();
+            assert_eq!(data, vec![0x33; size]);
+            if size != 0 {
+                assert!(super::super::inflate_block(&input, &mut data, size - 1).is_none());
+                assert!(data.is_empty());
+            }
+            *input.last_mut().unwrap() ^= 1;
+            assert!(super::super::inflate_block(&input, &mut data, 65536).is_none());
+            assert!(data.is_empty());
+        }
     }
 
     fn key(i: u64) -> Key {

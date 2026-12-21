@@ -702,7 +702,7 @@ pub(crate) fn trim_idle() {
     // Local memory can be exhausted while shared memory has ample room.
     // Sample outside the pool lock. Let short gaps reuse their spare.
     let card_tight = crate::cardmem::over_target();
-    let urgent = crate::cardmem::pressure_level() >= 3;
+    let urgent = crate::cardmem::pressure_level() >= 3 || crate::cardmem::reclaiming();
     let mut card_spares = Vec::new();
     let retain_upload = crate::perf_flags::upload_heap_retain();
     let now = Instant::now();
