@@ -60,7 +60,9 @@
 //! estimate does not fit under `g_mem_stream_pool_budget` is refused (except
 //! a small chunk that can reuse an already charged page) and
 //! sets `g_mem_stream_starved`; a new small page is refused when the
-//! counter stands at the budget. The peak is kept. This module keeps its
+//! counter stands at the budget. On small automatic pools, virtual-only
+//! maps can borrow up to 32 MiB across all callers within the original
+//! limit. Frees repay this first. The peak is kept. This module keeps its
 //! own count from what it holds, for the frame line beside the title's.
 //!
 //! **The GPU side.** Nothing of the arena is on the card: a buffer whose
@@ -407,6 +409,32 @@ impl Locked {
     fn budget(&self) -> u64 {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
+    }
+    fn set_budget(&self, bytes: u64) {
+        // SAFETY: the same counter, only changed under the title pager lock.
+        unsafe { (self.0.budget as *mut u64).write_volatile(bytes) }
+    }
+    fn charge(&self, bytes: u64, ceiling: u64) {
+        let used = self.used() + bytes;
+        let budget = self.budget();
+        debug_assert!(used <= ceiling);
+        // Only virtual-only maps admitted by map_ceiling can reach here
+        // over the regular cap. Publish exactly what was committed.
+        if used > budget {
+            CPU_CREDIT.store(CPU_CREDIT.load(Relaxed) + (used - budget), Relaxed);
+            self.set_budget(used);
+        }
+        self.set_used(used);
+    }
+    fn repay(&self) {
+        let credit = CPU_CREDIT.load(Relaxed);
+        if credit == 0 { return; }
+        let budget = self.budget();
+        let returned = repayment(budget, credit, self.used());
+        if returned != 0 {
+            self.set_budget(budget - returned);
+            CPU_CREDIT.store(credit - returned, Relaxed);
+        }
     }
     fn starve(&self) {
         // SAFETY: the title's flag, a byte in its image.
@@ -780,7 +808,7 @@ impl State {
     }
 
     /// Reuse existing slots before charging a new page to the pool.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool, blocks: u64) -> Option<usize> {
+    fn slots(&mut self, t: &Locked, n: u32, gpu: bool, blocks: u64, ceiling: u64) -> Option<usize> {
         let tight = BUDGET_FROM.load(Relaxed) == BUDGET_AUTO
             && t.budget().saturating_sub(t.used()).saturating_sub(blocks) <= 128 << 20;
         if let Some(at) = self.reuse_slots(n, gpu, tight) {
@@ -789,7 +817,7 @@ impl State {
         let asked = u64::from(n) * SLOT as u64;
         // Existing slots above cost no new page. The initial estimate
         // packs CPU and GPU slots together, but real pages are separate.
-        if !crate::memory_budget::page_fits(t.used(), t.budget(), blocks, PAGE as u64) {
+        if !crate::memory_budget::page_fits(t.used(), ceiling, blocks, PAGE as u64) {
             t.starve();
             refuse(REFUSED_BUDGET, asked);
             return None;
@@ -804,7 +832,7 @@ impl State {
             refuse(REFUSED_ROOM, asked);
             return None;
         }
-        t.set_used(t.used() + PAGE as u64);
+        t.charge(PAGE as u64, ceiling);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
@@ -1213,6 +1241,25 @@ fn slot_first_order(count: usize, size: impl Fn(usize) -> u64) -> smallvec::Smal
     order
 }
 
+// Leave a small, shared allowance for virtual-only maps, including clip
+// data. It is system memory, not an increase in the graphics card budget.
+// The extra bytes are charged immediately and repaid on the next frees.
+// No manual budget, mixed map or physical page can claim this allowance.
+// All updates are under Locked. The frame sampler rechecks before writing.
+static CPU_CREDIT: AtomicU64 = AtomicU64::new(0);
+const CPU_RESERVE: u64 = 32 << 20;
+
+fn repayment(budget: u64, credit: u64, used: u64) -> u64 {
+    credit.min(budget.saturating_sub(used))
+}
+
+fn map_ceiling(budget: u64, credit: u64, most: u64, physicals: usize, total: u64) -> u64 {
+    if physicals != 0 || total > 4 << 20 || most <= budget {
+        return budget;
+    }
+    budget.saturating_add(CPU_RESERVE.saturating_sub(credit)).min(most)
+}
+
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
@@ -1250,8 +1297,14 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // Only blocks and 16-slot chunks necessarily cost new pages. Multiple
     // sub-page chunks can all fit in paid pages. slots() charges each new
     // page against the remaining budget with all blocks reserved.
-    let available = t.budget().saturating_sub(t.used());
-    if blocks.saturating_add(whole_pages) > available {
+    let budget = t.budget();
+    let available = budget.saturating_sub(t.used());
+    let ceiling = if physicals == 0 && available < 8 << 20 && BUDGET_FROM.load(Relaxed) == BUDGET_AUTO
+        && ELASTIC_BASE.load(Relaxed) <= 4 << 30 && crate::play_profile::enabled()
+    {
+        map_ceiling(budget, CPU_CREDIT.load(Relaxed), ELASTIC_MOST.load(Relaxed), physicals, total)
+    } else { budget };
+    if blocks.saturating_add(whole_pages) > ceiling.saturating_sub(t.used()) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         let epoch = RefusalKind::Budget.epoch();
@@ -1272,7 +1325,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu, blocks)
+            st.slots(&t, slots_for(s), gpu, blocks, ceiling)
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
@@ -1299,6 +1352,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             }
         }
         add(REFUSED_MAPS, 1);
+        t.repay();
         // Rollback restores the exact state other threads saw before we
         // took the lock. It creates no capacity to wake them for. Snapshot
         // here so a real free between unlock and parking cannot be missed.
@@ -1308,17 +1362,23 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         backoff_refusal(refusal_kind, epoch);
         return false;
     }
+    // The preflight sum was held back from every slot hand-out. Charge
+    // all blocks at once, only after the entire map has succeeded.
+    if blocks != 0 { t.charge(blocks, ceiling); }
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
         if s >= BIG {
-            t.set_used(t.used().wrapping_add(round64k(s)));
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
         }
     }
-    if count > 1 && total > available && crate::play_profile::enabled() {
+    if ceiling > budget && t.used() > budget {
+        crate::play_profile::CPU_MAPS.fetch_add(1, Relaxed);
+        crate::play_profile::CPU_PAGES.fetch_add((t.used() - budget) >> 16, Relaxed);
+    }
+    if count > 1 && total > available && t.used() <= budget && crate::play_profile::enabled() {
         crate::play_profile::MAPS_RESCUED.fetch_add(1, Relaxed);
     }
     t.peak();
@@ -1393,6 +1453,7 @@ pub unsafe fn free_map(map: *mut u8) {
         }
     }
     let freed_budget = t.used() < used_before;
+    if freed_budget { t.repay(); }
     drop(g);
     drop(t);
     notify_freed(freed_budget, freed_slots);
@@ -1626,7 +1687,13 @@ pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let (used, budget) = title_use();
-    let mut next = elastic_next(budget, base, ELASTIC_MOST.load(Relaxed), used, refused, calm, card, target);
+    let credit = CPU_CREDIT.load(Relaxed);
+    let ordinary = budget.saturating_sub(credit);
+    let most = ELASTIC_MOST.load(Relaxed);
+    // A regular step can absorb a CPU loan, but a stale frame must never
+    // count the loan twice or lower the ceiling while it is in use.
+    let mut next = elastic_next(ordinary, base, most, used, refused, calm, card, target);
+    if credit != 0 && next < budget { return None; }
     if next < budget {
         let cool = ELASTIC_SHRINK_COOL.fetch_add(1, Relaxed);
         if cool % ELASTIC_SHRINK_EVERY != 0 {
@@ -1635,18 +1702,17 @@ pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
     } else if next > budget {
         ELASTIC_SHRINK_COOL.store(0, Relaxed);
     }
-    if next == budget {
+    if next == budget && credit == 0 {
         return None;
     }
     let l = Locked::take();
     // The unlocked frame sample is only a hint. A hand-out can arrive
     // while we wait for the lock; never shrink below live allocations.
-    if !crate::memory_budget::can_publish(budget, next, l.budget(), l.used()) {
+    if credit != CPU_CREDIT.load(Relaxed) || !crate::memory_budget::can_publish(budget, next, l.budget(), l.used()) {
         return None;
     }
-    // SAFETY: the title's pool budget, eight bytes in its image, written
-    // under its lock as its pager reads it.
-    unsafe { (l.0.budget as *mut u64).write_volatile(next) };
+    l.set_budget(next);
+    CPU_CREDIT.store(0, Relaxed);
     let own = TITLE_OWN_BUDGET.load(Relaxed);
     if own > 0 && l.0.categories != 0 {
         let orig = std::array::from_fn(|i| TITLE_CATEGORIES[i].load(Relaxed));
@@ -1903,6 +1969,26 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn loren_cpu_reserve_is_bounded_across_maps_and_excludes_gpu_pages() {
+        const MB: u64 = 1 << 20;
+        let b = 3072u64 << 20;
+        let most = 3977u64 << 20;
+        assert_eq!(map_ceiling(b, 0, most, 0, 4096), b + CPU_RESERVE);
+        assert_eq!(map_ceiling(b + 7 * MB, 7 * MB, most, 0, MB), b + CPU_RESERVE);
+        assert_eq!(map_ceiling(b, CPU_RESERVE, most, 0, MB), b);
+        assert_eq!(map_ceiling(b, 0, most, 1, MB), b);
+        assert_eq!(map_ceiling(b, 0, most, 0, 5 * MB), b);
+        assert_eq!(map_ceiling(most - MB, 0, most, 0, MB), most);
+        assert_eq!(map_ceiling(b, 0, 0, 0, MB), b);
+        // Partial free, full rollback and a free spanning the regular pool.
+        let loan = 7 * MB;
+        assert_eq!(repayment(b + loan, loan, b + 3 * MB), 4 * MB);
+        assert_eq!(repayment(b + loan, loan, b), loan);
+        assert_eq!(repayment(b + loan, loan, b - MB), loan);
+        assert_eq!(repayment(b + loan, loan, b + loan), 0);
+    }
 
     #[test]
     fn loren_stream_budget_preserves_an_arrival_window_but_yields_under_pressure() {

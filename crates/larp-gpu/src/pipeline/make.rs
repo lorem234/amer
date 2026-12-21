@@ -1435,16 +1435,28 @@ fn released_for_binding(p: &Pending) -> bool {
         && !p.computes() && !p.shaders.is_empty()
 }
 
+// A pipeline can already have a retention slot but still be sitting
+// behind speculative work. Move it to the request queue on first bind,
+// without claiming a draw, starting a second job or taking another slot.
+fn pending_binding(p: &Pending) -> bool {
+    p.world.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == QUEUED
+        && p.asked.load(Ordering::Relaxed) == u64::MAX
+        && !p.computes() && !p.shaders.is_empty()
+}
+
 pub(super) fn hint_binding(p: &Arc<Pending>) {
-    if !released_for_binding(p) || !PHASES_DONE.load(Ordering::Relaxed)
+    if p.made.get().is_some() || !PHASES_DONE.load(Ordering::Relaxed)
+        || !(pending_binding(p) || released_for_binding(p))
         || !keep_world_load() || WORKERS.load(Ordering::Relaxed) == 0
         || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) || super::skipped_shader(&p.shaders).is_some()
     {
         return;
     }
-    mark_prewarm(p, &BIND_MARKED, BIND_LIMIT);
-    if p.world.load(Ordering::Relaxed) {
-        start(p, QUEUED);
+    if !p.world.load(Ordering::Relaxed) {
+        mark_prewarm(p, &BIND_MARKED, BIND_LIMIT);
+    }
+    if p.world.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) < REQUESTED {
+        start(p, REQUESTED);
         if crate::play_profile::enabled() {
             crate::play_profile::BIND_HINTS.fetch_add(1, Ordering::Relaxed);
         }
@@ -2826,6 +2838,21 @@ mod tests {
         mark_prewarm(&extra, &count, WORLD_LOAD_MAX);
         assert!(!extra.world.load(Ordering::Relaxed));
         assert!(!kept_under_commit_guard(true, true));
+    }
+
+    #[test]
+    fn loren_bound_world_pipeline_overtakes_speculation_once() {
+        let mut q = Queue::new();
+        let other = pending("pixel", "background");
+        let bound = pending("pixel", "bound");
+        bound.world.store(true, Ordering::Relaxed);
+        assert_eq!(q.push(&other, QUEUED), Some(true));
+        assert_eq!(q.push(&bound, QUEUED), Some(true));
+        assert!(pending_binding(&bound));
+        assert_eq!(q.push(&bound, REQUESTED), Some(false));
+        assert!(!pending_binding(&bound));
+        assert_eq!(bound.asked.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(drained(&mut q), ["bound", "background"]);
     }
 
     #[test]

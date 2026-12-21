@@ -160,7 +160,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let seeks = seek_penalty(&file);
     tracing::debug!(archive = basename(&name), iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
+    let mut state = File::new(file, seeks, id);
+    state.animation = animation_archive(&name);
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
     put(out, file)
 }
 
@@ -288,6 +290,9 @@ static NEXT_FILE_GEN: AtomicU64 = AtomicU64::new(1);
 
 struct File {
     file: std::fs::File,
+    // Classify the archive once, never inspect a title's transient debug
+    // name or infer a clip from the size of an unrelated resource.
+    animation: bool,
     // FILE_SHARE_READ excludes writers for this open. Keep the length off
     // the workers' hot path along with the store's file identity.
     length: Option<u64>,
@@ -312,6 +317,7 @@ impl File {
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
         File {
+            animation: false,
             length: file.metadata().ok().map(|m| m.len()),
             file,
             generation: NEXT_FILE_GEN.fetch_add(1, Ordering::Relaxed),
@@ -756,7 +762,9 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         };
         drop(lanes);
         if index < 2 || (profile && index < 4) {
-            let wanted = normal_priority(index, normal, job.queued.age_ms());
+            let age = job.queued.age_ms();
+            let wanted = normal_priority(index, normal, age)
+                || (index < 4 && job.kind == StreamKind::Animation && age >= 16);
             if wanted != normal && set_storage_priority(wanted) {
                 normal = wanted;
             }
@@ -771,6 +779,9 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         if profile {
             let start = Some(job.queued.instant());
             job.kind.wait().finish(start);
+            if job.kind == StreamKind::Animation {
+                larp_gpu::play_profile::ANIMATION_QUEUE.finish(start);
+            }
             if job.polled_title {
                 larp_gpu::play_profile::POLLED_TITLE.finish(start);
             }
@@ -801,6 +812,12 @@ fn work(scheduler: &'static Scheduler, index: usize) {
             larp_gpu::play_profile::LANDING.finish(start);
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        if profile && job.kind == StreamKind::Animation {
+            larp_gpu::play_profile::ANIMATION_DONE.finish(Some(job.queued.instant()));
+            if result.is_err() {
+                larp_gpu::play_profile::ANIMATION_FAILED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -894,21 +911,39 @@ impl Lanes {
             let class = winner.class;
             let finish = self.lanes.iter().filter_map(|(&lane_id, lane)| {
                 let (seq, req, queued, _, kind) = lane.reads.front()?;
-                let (marker, status) = lane.statuses.front()?;
-                if lane.class < class || *seq >= *marker || req.source_size > 256 << 10
-                    || !fits(staging_bytes(req))
+                if lane.class < class || !fits(staging_bytes(req)) { return None; }
+                // Clip reads can be buried behind bulk traffic well before
+                // a status is polled. Respect FIFO, staging, class and the
+                // existing bypass limit. A nearly completed polled marker
+                // still wins. Charge the full size to both clocks below.
+                let before = |i, end| lane.reads.get(i).is_some_and(|r| r.0 < end);
+                if *kind == StreamKind::Animation && req.source_size <= 256 << 10
+                    && req.destination_size <= 1 << 20 && queued.age_ms() >= 16
                 {
+                    let finishing = lane.statuses.front().is_some_and(|(end, st)| {
+                        *seq < *end && !before(4, *end) && st.entry().polled.load(Ordering::Relaxed)
+                    });
+                    let rank = if finishing { 0 } else { 2 };
+                    return Some(((std::cmp::Reverse(lane.class), rank, 0, *seq), lane_id));
+                }
+                let (marker, status) = lane.statuses.front()?;
+                if *seq >= *marker || req.source_size > 256 << 10 {
                     return None;
                 }
                 // Sequence numbers span lanes. Probe the boundaries directly,
                 // never scan a whole batch under the lock.
-                let before = |i| lane.reads.get(i).is_some_and(|r| r.0 < *marker);
+                let before = |i| before(i, *marker);
                 let small = req.source_size <= 8 << 10 && req.destination_size <= 32 << 10;
                 if before(if small { SMALL_TAIL } else { BURST_TAIL }) { return None; }
                 let polled = status.entry().polled.load(Ordering::Relaxed);
-                let title = polled && *kind == StreamKind::Title && req.destination_size <= 1 << 20;
+                let title = polled && *kind != StreamKind::Texture && req.destination_size <= 1 << 20;
                 let (rank, left) = if before(4) {
-                    if !title || queued.age_ms() < POLLED_WAIT_MS {
+                    // During the menu transition the title is actively
+                    // polling this marker. Keep normal fairness and the
+                    // large-batch age gap, but start helping one poll in.
+                    if !title { return None; }
+                    let threshold = if crate::mapmouse::opening() { 8 } else { POLLED_WAIT_MS };
+                    if queued.age_ms() < threshold {
                         return None;
                     }
                     let burst = before(POLLED_TAIL);
@@ -945,11 +980,17 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into, kind) = lane.reads.pop_front()?;
-        let polled_title = kind == StreamKind::Title && lane.statuses.front().is_some_and(|(end, st)| {
+        let polled_title = kind != StreamKind::Texture && lane.statuses.front().is_some_and(|(end, st)| {
             seq < *end && st.entry().polled.load(Ordering::Relaxed)
         });
         if expedited && polled_title && larp_gpu::play_profile::enabled() {
             larp_gpu::play_profile::POLLED_STARTS.fetch_add(1, Ordering::Relaxed);
+        }
+        if expedited && kind == StreamKind::Animation {
+            self.weighted_due = self.weighted_due.max(5);
+            if larp_gpu::play_profile::enabled() {
+                larp_gpu::play_profile::ANIMATION_ADVANCED.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
@@ -1325,6 +1366,11 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
     let kind = if matches!(into, Some(Destination::Buffer(_))) || request.options & BCPACK != 0 {
         StreamKind::Texture
+    } else if request.file_source().is_some_and(|file| {
+        // SAFETY: the title retains the file object from enqueue through completion.
+        unsafe { (*file).state.animation }
+    }) {
+        StreamKind::Animation
     } else {
         StreamKind::Title
     };
@@ -1441,6 +1487,10 @@ extern "system" fn submit(this: QueueRef) {
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
     close_lane(unsafe { &*this }.state.id);
+}
+
+fn animation_archive(path: &str) -> bool {
+    basename(path).eq_ignore_ascii_case("anim.rpf")
 }
 
 fn basename(path: &str) -> &str {
@@ -2008,6 +2058,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            animation: false,
             file: std::fs::File::open(&path).unwrap(),
             length: Some(bytes.len() as u64),
             generation: NEXT_FILE_GEN.fetch_add(1, Ordering::Relaxed),
@@ -2090,6 +2141,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            animation: false,
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
             length: Some(bytes.len() as u64),
             generation: NEXT_FILE_GEN.fetch_add(1, Ordering::Relaxed),
@@ -2411,6 +2463,42 @@ mod queue_tests {
         lanes.finish(&before, Ok(()));
         assert!(is_complete(array, 0));
         release(array);
+    }
+
+    #[test]
+    fn loren_delayed_animation_gets_one_start_in_six_without_crossing_class_or_fifo() {
+        assert!(animation_archive(r"G:\pack\ANIM.RPF"));
+        assert!(!animation_archive("g:/nonanim.rpf"));
+        for (class, size, expected) in [(0, 128, 2), (-1, 128, 1), (0, 300 << 10, 1)] {
+            let mut lanes = test_lanes(16 << 20);
+            lanes.lanes.insert(1, Lane::new(0, 128));
+            let mut clips = Lane::new(class, 128);
+            for _ in 0..2 {
+                clips.unsubmitted.push(Command::Read(test_req(size, 0), None, StreamKind::Animation));
+            }
+            lanes.lanes.insert(2, clips);
+            lanes.submit(2);
+            let clips = lanes.lanes.get_mut(&2).unwrap();
+            clips.clock = 1 << 20;
+            for r in &mut clips.reads { r.2 = Stamp::aged(100); }
+            for _ in 0..8 { push_read(&mut lanes, 1, 128); }
+            // The lower class must actually be behind by virtual time.
+            // Equal class clocks otherwise favour the lower class index.
+            lanes.clock[0] = 1 << 20;
+            let job = lanes.start().unwrap();
+            assert_eq!(job.lane, expected);
+            if expected == 2 {
+                for _ in 0..5 {
+                    let bulk = lanes.start().unwrap();
+                    assert_eq!(bulk.lane, 1);
+                    lanes.finish(&bulk, Ok(()));
+                }
+                let next = lanes.start().unwrap();
+                assert_eq!((next.lane, next.seq), (2, job.seq + 1));
+                lanes.finish(&next, Ok(()));
+            }
+            lanes.finish(&job, Ok(()));
+        }
     }
 
     #[test]

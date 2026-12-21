@@ -249,6 +249,42 @@ impl Drop for Front {
     }
 }
 
+// Copy command data once. Zero only the padding word instead of clearing
+// the entire destination before overwriting it with the producer's data.
+#[inline]
+fn append_blob(words: &mut Vec<u64>, blob: &[u8]) {
+    if blob.is_empty() { return; }
+    let count = blob.len().div_ceil(8);
+    let from = words.len();
+    words.reserve(count);
+    // SAFETY: reserve provides count writable words disjoint from blob.
+    // The copy fills all whole words. For a partial last word, initialize
+    // its trailing bytes too before increasing the visible length.
+    unsafe {
+        let dst = words.as_mut_ptr().add(from);
+        if blob.len() % 8 != 0 { dst.add(count - 1).write(0); }
+        std::ptr::copy_nonoverlapping(blob.as_ptr(), dst.cast(), blob.len());
+        words.set_len(from + count);
+    }
+}
+
+#[test]
+fn loren_command_payloads_preserve_unaligned_data_and_zero_each_tail() {
+    let source: Vec<u8> = (0..=255).collect();
+    let mut words = vec![u64::MAX; 2];
+    let mut expected = words.clone();
+    for len in 0..=255 {
+        let blob = &source[1..1 + len];
+        append_blob(&mut words, blob);
+        for part in blob.chunks(8) {
+            let mut bytes = [0; 8];
+            bytes[..part.len()].copy_from_slice(part);
+            expected.push(u64::from_ne_bytes(bytes));
+        }
+    }
+    assert_eq!(words, expected);
+}
+
 impl Front {
     /// Pins a COM object pointer (`Pipeline`, `Resource`, `Heap`, `Signature`, ...)
     /// until this recording finishes translating or drops, preventing UAF on
@@ -330,12 +366,7 @@ impl Front {
         self.words.push(0);
         self.words.extend_from_slice(args);
         for blob in blobs {
-            let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
-            // SAFETY: the words just made hold the bytes; plain data.
-            unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
-            };
+            append_blob(&mut self.words, blob);
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
@@ -1845,8 +1876,7 @@ fn binding_tail<'a>(
 }
 
 // Finish a binding group with at most one ordinary draw or dispatch.
-// The next group starts with a fresh state lock. Commands with other
-// effects (indirect execution, unusual mesh dimensions, barriers and
+// Other effects (indirect execution, unusual mesh dimensions, barriers and
 // uploads) still use their original handlers, including diagnostics.
 #[inline]
 fn finish_binding<'a>(
@@ -1863,6 +1893,46 @@ fn finish_binding<'a>(
             || (op == Plain::DISPATCH_MESH as u64 && matches!(args, [_, 1, 1]))
             || (op == Plain::DISPATCH_MESH_X as u64 && matches!(args, [_, _, 0, _]))
     })
+}
+
+// Consecutive direct draws often share one pipeline. Replay the next
+// bindings and draws in order under the existing state lock. Bound lock
+// duration and stop before the 64-command abandonment poll, a pipeline
+// change (first-bind bookkeeping is outside the lock) or any other op.
+#[inline]
+fn direct_run<'a>(
+    words: &mut std::iter::Peekable<impl Iterator<Item = (u64, &'a [u64])>>,
+    calls: u64,
+    mut apply: impl FnMut(bool, u64, &[u64]),
+) -> u64 {
+    let mut extra = 0;
+    for _ in 0..4 {
+        extra += binding_tail(words, calls + extra, |op, w| apply(false, op, w));
+        let Some((op, args)) = finish_binding(words, calls + extra) else { break };
+        apply(true, op, args);
+        extra += 1;
+    }
+    extra
+}
+
+#[test]
+fn loren_direct_run_preserves_order_boundaries_and_lock_limit() {
+    let draw = (Plain::DRAW as u64, &[1, 2, 3, 4][..]);
+    let set = (TABLE, &[1, 2, 3][..]);
+    let mesh = (Plain::DISPATCH_MESH as u64, &[7, 1, 1][..]);
+    let mut words = [draw, set, mesh, draw, draw, draw].into_iter().peekable();
+    let mut seen = Vec::new();
+    assert_eq!(direct_run(&mut words, 1, |direct, op, _| seen.push((direct, op))), 5);
+    assert_eq!(seen, [(true, draw.0), (false, TABLE), (true, mesh.0), (true, draw.0), (true, draw.0)]);
+    assert_eq!(words.next(), Some(draw));
+    for stop in [RESET, CLOSE, BARRIER, UPLOAD, COPY_TEXTURE, Plain::SET_PIPELINE as u64] {
+        let mut words = [draw, (stop, &[][..]), draw].into_iter().peekable();
+        assert_eq!(direct_run(&mut words, 1, |_, _, _| {}), 1);
+        assert_eq!(words.next().unwrap().0, stop);
+    }
+    let mut words = [draw, set, mesh].into_iter().peekable();
+    assert_eq!(direct_run(&mut words, 61, |_, _, _| {}), 2);
+    assert_eq!(words.next(), Some(mesh));
 }
 
 #[test]
@@ -1986,13 +2056,10 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool, 
                 } else {
                     bind(host, s, op, w);
                 }
-                let extra = binding_tail(&mut words, calls, |op, w| bind(host, s, op, w));
-                grouped += extra;
-                calls += extra;
-                if let Some((op, args)) = finish_binding(&mut words, calls) {
-                    calls += 1;
-                    grouped += 1;
-                    if op == Plain::DISPATCH as u64 {
+                let extra = direct_run(&mut words, calls, |direct, op, args| {
+                    if !direct {
+                        bind(host, s, op, args);
+                    } else if op == Plain::DISPATCH as u64 {
                         super::count_dispatch();
                         s.dispatch(host, args[0] as u32, args[1] as u32, args[2] as u32, false);
                     } else {
@@ -2006,7 +2073,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool, 
                                 args[3] as i32, args[4] as u32);
                         }
                     }
-                }
+                });
+                grouped += extra;
+                calls += extra;
             });
             continue;
         }

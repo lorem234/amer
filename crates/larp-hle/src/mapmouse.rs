@@ -191,6 +191,55 @@ fn now_us() -> u64 {
     START.elapsed().as_micros() as u64
 }
 
+// Pad-only Play observes the existing update entry on the title thread.
+// No cursor hooks, camera changes or handler pointers on the input thread.
+static OBSERVE_BASE: AtomicUsize = AtomicUsize::new(0);
+static MENU_PRESS: AtomicU64 = AtomicU64::new(0);
+static LAST_VISIBLE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn menu_pressed() {
+    if OBSERVE_BASE.load(Ordering::Acquire) == 0 { return; }
+    let now = now_us().max(1);
+    let last = LAST_VISIBLE.load(Ordering::Relaxed);
+    // A press to close an active map must not trigger another boost.
+    if last == 0 || now.saturating_sub(last) > MAP_UPDATE_STALE_US {
+        MENU_PRESS.store(now, Ordering::Release);
+    }
+}
+
+fn transition_age(start: u64, now: u64) -> Option<u64> {
+    let age = now.checked_sub(start)?;
+    (start != 0 && age <= 10_000_000).then_some(age)
+}
+
+pub(crate) fn opening() -> bool {
+    let start = MENU_PRESS.load(Ordering::Acquire);
+    if start == 0 { return false; }
+    let age = transition_age(start, now_us());
+    if age.is_none() {
+        let _ = MENU_PRESS.compare_exchange(start, 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
+    age.is_some_and(|us| us <= 750_000)
+}
+
+unsafe extern "C" fn observe_update(regs: *mut Regs) {
+    let base = OBSERVE_BASE.load(Ordering::Acquire);
+    if base == 0 { return; }
+    // SAFETY: same checked update site and live handler as map_update_entered.
+    // Only read a visible bound widget on its owner thread.
+    let handler = unsafe { (*regs).rcx };
+    if !unsafe { is_map_active_at(base, handler, 0, true) } { return; }
+    let now = now_us().max(1);
+    LAST_VISIBLE.store(now, Ordering::Relaxed);
+    let start = MENU_PRESS.load(Ordering::Acquire);
+    if start != 0 && now >= start
+        && MENU_PRESS.compare_exchange(start, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+        && let Some(us) = transition_age(start, now)
+    {
+        tracing::info!(elapsed_ms = us / 1000, "map: controller Menu press to first visible map update");
+    }
+}
+
 fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
@@ -1037,7 +1086,9 @@ pub(crate) fn pad() -> MapPad {
 /// hook's prologue is checked inside the image first, so another build
 /// gets no hook.
 pub unsafe fn install(base: usize) {
-    if !*HOOKS_ON {
+    let observe = !*HOOKS_ON && larp_gpu::play_profile::enabled()
+        && !crate::modules::gameinput::mouse::mnk_enabled();
+    if !*HOOKS_ON && !observe {
         return;
     }
     if !bytes_match(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE)
@@ -1045,6 +1096,18 @@ pub unsafe fn install(base: usize) {
         || !bytes_match(base, MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE)
     {
         tracing::info!("mouse and keyboard: not build 1.0.2.1's map: no mouse on the map");
+        return;
+    }
+    if observe {
+        // SAFETY: the update prologue and both other build signatures
+        // matched above. No mouse or touchpad path is enabled here.
+        match unsafe { callhook::hook_entry(base + MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE, observe_update) } {
+            Ok(_) => {
+                OBSERVE_BASE.store(base, Ordering::Release);
+                tracing::info!("map: controller transition timing enabled");
+            }
+            Err(e) => tracing::warn!(error = %e, "map: controller timing unavailable"),
+        }
         return;
     }
     if larp_gpu::hud_layout::virtual_hud() && larp_core::NATIVE_OUTPUT.get().is_some() {
@@ -1129,6 +1192,14 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn loren_menu_timing_excludes_unpaired_or_stale_presses() {
+        assert_eq!(super::transition_age(0, 123), None);
+        assert_eq!(super::transition_age(200, 199), None);
+        assert_eq!(super::transition_age(200, 2_000_200), Some(2_000_000));
+        assert_eq!(super::transition_age(200, 10_000_201), None);
+    }
+
     use super::*;
 
     #[test]

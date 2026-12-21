@@ -43,7 +43,7 @@ impl Shard {
 
     // Second chance for frequently zoomed assets. A scan of unrelated world
     // data should evict cold entries first. One order entry per live key.
-    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) {
+    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize, animation: bool) {
         let cost = value.capacity();
         if cost > budget || self.data.contains_key(&key) {
             return;
@@ -65,7 +65,9 @@ impl Shard {
         }
         self.order.push_back(key);
         self.used += cost;
-        self.data.insert(key, (value, false));
+        // Give a newly loaded clip one clock pass before bulk world
+        // streaming can evict it. No pinning and no additional quota.
+        self.data.insert(key, (value, animation));
     }
 }
 
@@ -214,6 +216,7 @@ fn serve_inner(request: &Request, limit: usize, batch: Option<&Arc<super::ReadBa
         return None;
     }
     let memory = request.options & MEMORY_SOURCE != 0;
+    let mut animation = false;
     let source = if memory {
         // SAFETY: request validation and lifetime are the same as read_source.
         let bytes = unsafe {
@@ -223,6 +226,7 @@ fn serve_inner(request: &Request, limit: usize, batch: Option<&Arc<super::ReadBa
     } else {
         // SAFETY: file reference is held by this worker until completion.
         let file = unsafe { &*request.source.cast::<super::Instance<super::File>>() };
+        animation = file.state.animation;
         Source::File {
             generation: file.state.generation,
             offset: request.offset,
@@ -256,7 +260,7 @@ fn serve_inner(request: &Request, limit: usize, batch: Option<&Arc<super::ReadBa
         bucket
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, decoded.clone(), limit);
+            .insert(key, decoded.clone(), limit, animation);
         Ok(Entry::Decoded(decoded))
     })())
 }
@@ -531,7 +535,7 @@ pub(super) mod tests {
                     super::super::inflate_block(black_box(&compressed), &mut data, size).unwrap();
                     assert_eq!(data.len(), size);
                     black_box(&data);
-                    cache.insert(key, Arc::new(data), size * 16);
+                    cache.insert(key, Arc::new(data), size * 16, false);
                 }
                 if run != 0 { times.push(begin.elapsed().as_micros()); }
             }
@@ -603,17 +607,29 @@ pub(super) mod tests {
         }
     }
     #[test]
+    fn loren_cold_animation_survives_a_bulk_eviction_but_gives_up_its_space() {
+        let mut cache = Shard::default();
+        for i in 0..3 {
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16, i == 0);
+        }
+        assert!(cache.data.contains_key(&key(0)));
+        assert!(!cache.data.contains_key(&key(1)));
+        cache.insert(key(3), Arc::new(vec![3; 8]), 16, false);
+        assert!(!cache.data.contains_key(&key(0)));
+        assert_eq!(cache.used, 16);
+    }
+    #[test]
     fn clock_keeps_hot_entries_and_active_copies_survive_eviction() {
         let mut cache = Shard::default();
         for i in 0..2 {
-            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16);
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16, false);
         }
         let hold = cache.get(&key(0)).unwrap();
-        cache.insert(key(2), Arc::new(vec![2; 8]), 16);
+        cache.insert(key(2), Arc::new(vec![2; 8]), 16, false);
         assert!(cache.get(&key(1)).is_none());
         assert!(cache.get(&key(0)).is_some());
         for i in 3..9 {
-            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16);
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16, false);
         }
         assert_eq!(hold.as_slice(), &[0; 8]);
         assert_eq!(cache.used, 16);
@@ -622,12 +638,12 @@ pub(super) mod tests {
     fn concurrent_misses_cannot_double_charge_or_override_a_value() {
         let mut cache = Shard::default();
         for _ in 0..4 {
-            cache.insert(key(1), Arc::new(vec![3; 8]), 8);
+            cache.insert(key(1), Arc::new(vec![3; 8]), 8, false);
         }
         assert_eq!((cache.used, cache.order.len()), (8, 1));
         assert!(cache.get(&key(2)).is_none());
         assert!(cache.get(&Key { size: 7, ..key(1) }).is_none());
-        cache.insert(key(3), Arc::new(vec![0; 9]), 8);
+        cache.insert(key(3), Arc::new(vec![0; 9]), 8, false);
         assert!(cache.get(&key(1)).is_some());
         assert_eq!(budget_mb(Some(8)), 0);
     }

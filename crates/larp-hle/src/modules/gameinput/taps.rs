@@ -18,6 +18,9 @@ fn bits(p: PadState) -> u16 {
 impl Taps {
     pub(super) fn actions(&mut self, pad: PadState, active: bool, now: u64) -> PadState {
         let buttons = pad.buttons & (super::UP | super::MENU | super::VIEW | super::Y);
+        if active && buttons & super::MENU != 0 && u32::from(self.previous) & super::MENU == 0 {
+            crate::mapmouse::menu_pressed();
+        }
         self.poll(PadState { buttons, ..Default::default() }, active, now)
     }
 

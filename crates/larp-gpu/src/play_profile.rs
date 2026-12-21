@@ -87,19 +87,26 @@ pub static NORMAL_READS: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamKind {
     Title,
+    Animation,
     Texture,
 }
 
 impl StreamKind {
     pub fn wait(self) -> &'static Timing {
         match self {
-            Self::Title => &TITLE_QUEUE,
+            Self::Title | Self::Animation => &TITLE_QUEUE,
             Self::Texture => &TEXTURE_QUEUE,
         }
     }
 }
 
 pub static POLLED_TITLE: Timing = Timing::NEW;
+pub static ANIMATION_QUEUE: Timing = Timing::NEW;
+pub static ANIMATION_DONE: Timing = Timing::NEW;
+pub static ANIMATION_ADVANCED: AtomicU64 = AtomicU64::new(0);
+pub static ANIMATION_FAILED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CPU_MAPS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CPU_PAGES: AtomicU64 = AtomicU64::new(0);
 pub static POLLED_STATUS: Timing = Timing::NEW;
 static TITLE_QUEUE: Timing = Timing::NEW;
 static TEXTURE_QUEUE: Timing = Timing::NEW;
@@ -129,6 +136,7 @@ pub(crate) fn report() {
         ("store", &STORE), ("mip_landing", &LANDING),
         ("polled_title_queue", &POLLED_TITLE), ("polled_status", &POLLED_STATUS),
         ("title_queue", &TITLE_QUEUE), ("texture_queue", &TEXTURE_QUEUE),
+        ("animation_queue", &ANIMATION_QUEUE), ("animation_done", &ANIMATION_DONE),
     ] {
         let x = timing.take();
         if x.count != 0 || x.ms > 0.0 {
@@ -144,6 +152,10 @@ pub(crate) fn report() {
         gpu_ranges_excluded = PROTECTED_RANGES.swap(0, Relaxed),
         pipeline_bind_hints = BIND_HINTS.swap(0, Relaxed),
         backlog_reads = BACKLOG_READS.swap(0, Relaxed),
+        expedited_animation = ANIMATION_ADVANCED.swap(0, Relaxed),
+        failed_animation = ANIMATION_FAILED.swap(0, Relaxed),
+        cpu_maps_rescued = CPU_MAPS.swap(0, Relaxed),
+        cpu_pages_borrowed = CPU_PAGES.swap(0, Relaxed),
         busy_batch_fallbacks = BUSY_READS.swap(0, Relaxed),
         file_reads_saved = JOINED_READS.swap(0, Relaxed),
         delayed_burst_reads = BURST_STARTS.swap(0, Relaxed),
