@@ -105,6 +105,7 @@ static TITLE_QUEUE: Timing = Timing::NEW;
 static TEXTURE_QUEUE: Timing = Timing::NEW;
 pub(crate) static PROTECTED_RANGES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BIND_HINTS: AtomicU64 = AtomicU64::new(0);
+pub static JOINED_READS: AtomicU64 = AtomicU64::new(0);
 pub static BURST_STARTS: AtomicU64 = AtomicU64::new(0);
 pub static POLLED_STARTS: AtomicU64 = AtomicU64::new(0);
 pub static SHORT_STARTS: AtomicU64 = AtomicU64::new(0);
@@ -140,6 +141,7 @@ pub(crate) fn report() {
         normal_priority_reads = NORMAL_READS.swap(0, Relaxed), expedited_reads = SHORT_STARTS.swap(0, Relaxed),
         gpu_ranges_excluded = PROTECTED_RANGES.swap(0, Relaxed),
         pipeline_bind_hints = BIND_HINTS.swap(0, Relaxed),
+        file_reads_saved = JOINED_READS.swap(0, Relaxed),
         delayed_burst_reads = BURST_STARTS.swap(0, Relaxed),
         expedited_polled_title_reads = POLLED_STARTS.swap(0, Relaxed),
         retained_mip_chains = RETAINED_MIPS.swap(0, Relaxed), mapped_geometry_retries = MAPPED_RETRIES.swap(0, Relaxed),

@@ -2080,7 +2080,8 @@ impl Presenting {
     /// of ours that has run lands its marks, in the order the lists ran.
     /// (A list landed already lands nothing.)
     fn land(&mut self) {
-        if !crate::cardzones::times() {
+        if !crate::cardzones::times() && !(crate::cardzones::sampling()
+            && self.lists.iter().any(|l| l.zones.active())) {
             return;
         }
         // SAFETY: our fence.

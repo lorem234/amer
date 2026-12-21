@@ -28,7 +28,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -564,6 +564,8 @@ struct Lane {
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, Request, Stamp, Option<Destination>, StreamKind)>,
+    // At most one short run per lane. No request or file pointers are held here.
+    batch: Option<Arc<ReadBatch>>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -579,6 +581,7 @@ unsafe impl Send for Lane {}
 
 /// A read a worker runs.
 struct Job {
+    batch: Option<Arc<ReadBatch>>,
     kind: StreamKind,
     polled_title: bool,
     lane: u64,
@@ -763,7 +766,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
             }
         }
         let service = larp_gpu::play_profile::start();
-        let result = execute(&job.request, job.into.as_ref());
+        let result = execute_grouped(&job.request, job.into.as_ref(), job.batch.as_ref());
         larp_gpu::play_profile::SERVICE.finish(service);
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
@@ -949,7 +952,11 @@ impl Lanes {
         }
         self.clock[class] += size * COST[class];
         lane.clock += size;
+        let batch = if larp_gpu::play_profile::enabled() {
+            lane.batch_for(seq, &request, queued)
+        } else { None };
         Some(Job {
+            batch,
             polled_title,
             kind,
             lane: id,
@@ -1016,7 +1023,76 @@ impl Lanes {
     }
 }
 
+// Join only small adjacent zlib file misses during a backlog. The first
+// missing entry does the I/O outside the scheduler and cache locks. Each
+// job still owns its validation, decompression, staging and completion.
+struct ReadBatch {
+    through: u64,
+    start: u64,
+    end: u64,
+    bytes: OnceLock<Option<Arc<Vec<u8>>>>,
+}
+
+impl ReadBatch {
+    fn read(&self, request: &Request) -> Option<SourceBytes> {
+        let from = request.offset.checked_sub(self.start)?;
+        let to = from.checked_add(u64::from(request.source_size))?;
+        if to > self.end - self.start { return None; }
+        // SAFETY: the calling worker holds its own open read-only file
+        // until completion. All members of the batch name this same file.
+        let file = &unsafe { &*request.file_source()? }.state;
+        if self.end > file.length? { return None; }
+        let mut leader = false;
+        let data = self.bytes.get_or_init(|| {
+            leader = true;
+            let mut buf = vec![0; (self.end - self.start) as usize];
+            // A failed combined read cannot fail any individual request.
+            // Retry only its own span through the ordinary error path.
+            stats::timed(Phase::Read, || read_handle(file, &mut buf, self.start)).ok()?;
+            Some(Arc::new(buf))
+        }).as_ref()?;
+        if !leader && larp_gpu::play_profile::enabled() {
+            larp_gpu::play_profile::JOINED_READS.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(SourceBytes::Joined(data.clone(), from as usize..to as usize))
+    }
+}
+
 impl Lane {
+    fn batch_for(&mut self, seq: u64, req: &Request, queued: Stamp) -> Option<Arc<ReadBatch>> {
+        if let Some(run) = self.batch.take() {
+            // Only this lane's FIFO pops consume the prechecked run.
+            if seq < run.through { self.batch = Some(run.clone()); }
+            if seq <= run.through { return Some(run); }
+        }
+        if self.reads.is_empty() || req.options != ZLIB
+            || req.source.is_null() || req.source_size == 0 || req.source_size > 64 << 10
+            || queued.age_ms() < 8
+        {
+            return None;
+        }
+        let start = req.offset;
+        let mut end = start.checked_add(u64::from(req.source_size))?;
+        let mut through = seq;
+        for (next, r, at, ..) in self.reads.iter().take(3) {
+            // No status, other file, other submit or memory source in between.
+            if through.checked_add(1) != Some(*next) || at.instant() != queued.instant()
+                || r.options != ZLIB || r.source != req.source || r.source_size == 0
+                || r.source_size > 64 << 10 || r.offset < end || r.offset - end > 4095
+            {
+                break;
+            }
+            let Some(last) = r.offset.checked_add(u64::from(r.source_size)) else { break };
+            if last - start > 192 << 10 { break; }
+            end = last;
+            through = *next;
+        }
+        if through == seq { return None; }
+        let run = Arc::new(ReadBatch { through, start, end, bytes: OnceLock::new() });
+        self.batch = Some(run.clone());
+        Some(run)
+    }
+
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
             class: priority.clamp(-1, 2).wrapping_add(1) as usize,
@@ -1024,6 +1100,7 @@ impl Lane {
             clock: 0,
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
+            batch: None,
             statuses: VecDeque::new(),
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
@@ -1377,7 +1454,14 @@ fn fail_with_read(request: &Request, hr: HRESULT, why: &str, read: Option<usize>
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
+#[cfg(test)]
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+    execute_grouped(request, into, None)
+}
+
+fn execute_grouped(
+    request: &Request, into: Option<&Destination>, batch: Option<&Arc<ReadBatch>>,
+) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1433,7 +1517,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
-    if let Some(result) = inflate_cache::serve(request) {
+    if let Some(result) = inflate_cache::serve(request, batch) {
         let entry = result?;
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| entry.fill(request, out))
@@ -1624,6 +1708,7 @@ thread_local! {
 enum SourceBytes {
     Memory(&'static [u8]),
     File(Vec<u8>, usize),
+    Joined(Arc<Vec<u8>>, std::ops::Range<usize>),
     Packed(Vec<u8>),
 }
 
@@ -1633,6 +1718,7 @@ impl std::ops::Deref for SourceBytes {
         match self {
             Self::Memory(data) => data,
             Self::File(data, size) => &data[..*size],
+            Self::Joined(data, range) => &data[range.clone()],
             Self::Packed(data) => data,
         }
     }
@@ -1720,13 +1806,18 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    read_handle(state, out, request.offset)
+        .map_err(|(done, hr)| fail_with_read(request, hr, "reading the source", Some(done)))
+}
+
+fn read_handle(state: &File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let result = read_exact_at(file, out, request.offset);
+    let result = read_exact_at(file, out, offset);
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
-    result.map_err(|(done, hr)| fail_with_read(request, hr, "reading the source", Some(done)))
+    result
 }
 
 /// The range has already been checked against the file length. Report the
@@ -2693,6 +2784,63 @@ mod queue_tests {
         assert!(out.iter().all(|&b| b == 0xa5));
         release::<File>(file.cast());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn loren_joined_reads_keep_the_exact_compressed_ranges_and_fallback() {
+        let path = std::env::temp_dir().join(format!("larp-joined-{}.bin", std::process::id()));
+        std::fs::write(&path, b"1234__5678__abcd__efgh").unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), None, None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let r = Request { source: file.cast_const(), ..test_req(4, ZLIB) };
+        let queued = Stamp::aged(80);
+        let mut lane = Lane::new(0, 16);
+        for i in 1..=5 {
+            lane.reads.push_back((i, Request { offset: i * 6, ..r }, queued, None, StreamKind::Title));
+        }
+        let first = lane.batch_for(0, &r, queued).unwrap();
+        assert_eq!((first.through, first.start, first.end), (3, 0, 22));
+        // A later worker can fill the cache first. Never include padding.
+        let mut requests = vec![r];
+        for seq in 1..=3 {
+            let (_, item, ..) = lane.reads.pop_front().unwrap();
+            assert!(Arc::ptr_eq(&first, &lane.batch_for(seq, &item, queued).unwrap()));
+            requests.push(item);
+        }
+        assert!(lane.batch.is_none());
+        assert_eq!(&*first.read(&requests[2]).unwrap(), b"abcd");
+        let held = first.bytes.get().unwrap().as_ref().unwrap();
+        for (q, expected) in requests.iter().zip([b"1234", b"5678", b"abcd", b"efgh"]) {
+            let bytes = first.read(q).unwrap();
+            assert_eq!(&*bytes, expected);
+            assert_eq!(bytes.as_ptr(), held[q.offset as usize..].as_ptr());
+        }
+        let short = ReadBatch { end: 23, start: 0, through: 3, bytes: OnceLock::new() };
+        assert!(short.read(&r).is_none());
+        assert_eq!(&*read_file_bytes(&r).unwrap(), b"1234");
+        assert!(first.read(&Request { offset: u64::MAX, ..r }).is_none());
+        release::<File>(file.cast());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn loren_file_runs_respect_submit_status_file_and_size_boundaries() {
+        let at = Stamp::aged(120);
+        let r = Request { source: std::ptr::dangling::<u8>().cast(), ..test_req(32, ZLIB) };
+        let second = Request { offset: 32, ..r };
+        let eligible = |seq, next, stamp| {
+            let mut lane = Lane::new(0, 8);
+            lane.reads.push_back((seq, next, stamp, None, StreamKind::Title));
+            lane.batch_for(0, &r, at).is_some()
+        };
+        assert!(eligible(1, second, at));
+        assert!(!eligible(2, second, at));
+        assert!(!eligible(1, second, Stamp::now()));
+        assert!(!eligible(1, Request { source: std::ptr::null(), ..second }, at));
+        assert!(!eligible(1, Request { options: ZLIB | MEMORY_SOURCE, ..second }, at));
+        assert!(!eligible(1, Request { offset: 31, ..second }, at));
+        assert!(!eligible(1, Request { offset: 4128, ..second }, at));
+        assert!(!eligible(1, Request { source_size: 65537, ..second }, at));
     }
 
     /// A file read whose range runs past the file's end fails with

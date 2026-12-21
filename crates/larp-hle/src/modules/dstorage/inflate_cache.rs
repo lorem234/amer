@@ -192,11 +192,16 @@ impl Entry {
 /// File reads are stable for the life of the open, read-only, FILE_SHARE_READ
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
-pub(super) fn serve(request: &Request) -> Option<Result<Entry, HRESULT>> {
-    serve_with_limit(request, budget())
+pub(super) fn serve(request: &Request, batch: Option<&Arc<super::ReadBatch>>) -> Option<Result<Entry, HRESULT>> {
+    serve_inner(request, budget(), batch)
 }
 
+#[cfg(test)]
 fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry, HRESULT>> {
+    serve_inner(request, limit, None)
+}
+
+fn serve_inner(request: &Request, limit: usize, batch: Option<&Arc<super::ReadBatch>>) -> Option<Result<Entry, HRESULT>> {
     if request.options != ZLIB && request.options != (ZLIB | MEMORY_SOURCE) {
         return None;
     }
@@ -234,7 +239,10 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry, HRE
     // No lock held during I/O, decoding or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
-        let compressed = super::unpacked_source(request, 0)?;
+        let compressed = match batch.and_then(|run| run.read(request)) {
+            Some(data) => data,
+            None => super::unpacked_source(request, 0)?,
+        };
         let mut data = decode_buffer(size as usize);
         // #820/#827: a decoder may have written part of a block when it
         // fails, with no reliable byte count. Replay the *same* source in

@@ -1522,10 +1522,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // SAFETY: as above.
     let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
     let f = front(this);
-    let mut heads: Vec<u64> = Vec::with_capacity(gs.len());
-    let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
+    // Most calls have one or two groups. Encode the headers directly
+    // after the count and presence flag, spilling only unusually large sets.
+    let mut args = smallvec::SmallVec::<[u64; 6]>::with_capacity(gs.len() + 2);
+    args.extend_from_slice(&[u64::from(count), 1]);
+    let mut blobs = smallvec::SmallVec::<[&[u8]; 4]>::with_capacity(gs.len());
     for g in gs {
-        heads.push(u64::from(g.kind) | u64::from(g.count) << 32);
+        args.push(u64::from(g.kind) | u64::from(g.count) << 32);
         let size = group_record_size(g.kind).unwrap_or(0);
         let bytes = bytes_of(g.records, size * g.count as usize);
         // Retain every `ID3D12Resource*` referenced by texture (offset 24, stride 64)
@@ -1545,8 +1548,6 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         }
         blobs.push(bytes);
     }
-    let mut args = vec![u64::from(count), 1];
-    args.extend_from_slice(&heads);
     f.put_with(BARRIER_GROUPS, &args, &blobs);
 }
 
@@ -1762,14 +1763,16 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
     })
 }
 
-// Apply consecutive root bindings under one state lock. Each setter
+// Apply consecutive root, input and fixed-state bindings under one state lock. Each setter
 // still runs in order, including table-fill identity and partial writes.
 // Never cross a draw, barrier, reset, upload or abandonment check.
 #[inline]
 fn binding(op: u64) -> bool {
-    matches!(op, TABLE | ROOT_VIEW | COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS)
+    matches!(op, TABLE | ROOT_VIEW | COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS | VERTEX_BUFFERS | INDEX_BUFFER)
         || op == Plain::COMPUTE_CONSTANT as u64 || op == Plain::GRAPHICS_CONSTANT as u64
         || op == Plain::COMPUTE_VIEW as u64 || op == Plain::GRAPHICS_VIEW as u64
+        || op == Plain::TOPOLOGY as u64 || op == Plain::STENCIL_REF as u64
+        || op == Plain::DEPTH_BOUNDS as u64 || op == Plain::QUAD_MASK as u64
 }
 
 #[inline]
@@ -1782,8 +1785,33 @@ fn packed_constants(w: &[u64]) -> &[u32] {
 }
 
 #[inline]
-fn bind(s: &mut crate::draw::State, op: u64, w: &[u64]) {
+fn bind(host: &crate::host::HostList, s: &mut crate::draw::State, op: u64, w: &[u64]) {
     match op {
+        INDEX_BUFFER => {
+            // SAFETY: recorded inline by index_buffer. The view is two
+            // aligned words with integer fields, copied by set_index_buffer.
+            let view = (w[0] != 0).then(|| {
+                let data = &w[1..3];
+                unsafe { &*data.as_ptr().cast::<IndexView>() }
+            });
+            s.set_index_buffer(view);
+        }
+        VERTEX_BUFFERS => {
+            let (start, count) = (w[0] as u32, (w[0] >> 32) as u32);
+            if w[1] == 0 {
+                s.clear_vertex_buffers(start, count);
+            } else {
+                let data = &w[2..2 + 2 * count as usize];
+                // SAFETY: vertex_buffers packs count consecutive two-word
+                // integer views here. The state copies them before returning.
+                let views = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<VertexView>(), count as usize) };
+                s.set_vertex_buffers(start, views);
+            }
+        }
+        _ if op == Plain::TOPOLOGY as u64 => s.set_topology(host, w[0] as u32),
+        _ if op == Plain::STENCIL_REF as u64 => s.set_stencil_ref(host, w[0] as u32),
+        _ if op == Plain::DEPTH_BOUNDS as u64 => s.set_depth_bounds(host, f32::unword(w[0]), f32::unword(w[1])),
+        _ if op == Plain::QUAD_MASK as u64 => s.set_quad_mask(w[0]),
         TABLE => s.set_table_noted(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], (w[0] & 2 != 0).then_some(w[2])),
         ROOT_VIEW => s.set_view(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], w[2]),
         COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => {
@@ -1855,6 +1883,24 @@ fn loren_binding_can_finish_one_draw_but_never_cross_a_check_or_side_effect() {
     assert_eq!(words.next(), Some(commands[4]));
 }
 
+const _: () = {
+    assert!(size_of::<VertexView>() == 16 && align_of::<VertexView>() <= align_of::<u64>());
+    assert!(size_of::<IndexView>() == 16 && align_of::<IndexView>() <= align_of::<u64>());
+};
+
+#[test]
+fn loren_input_bindings_do_not_cross_a_pipeline_or_a_draw() {
+    let ops = [VERTEX_BUFFERS, INDEX_BUFFER, Plain::TOPOLOGY as u64, Plain::STENCIL_REF as u64,
+        TABLE, Plain::DEPTH_BOUNDS as u64, Plain::QUAD_MASK as u64, Plain::SET_PIPELINE as u64,
+        Plain::DRAW_INDEXED as u64];
+    let mut words = commands(&ops).peekable();
+    let mut visited = Vec::new();
+    assert_eq!(binding_tail(&mut words, 1, |op, _| visited.push(op)), 7);
+    assert_eq!(visited, ops[..7]);
+    assert_eq!(words.next().unwrap().0, Plain::SET_PIPELINE as u64);
+    assert_eq!(binding_tail(&mut words, 9, |_, _| unreachable!()), 0);
+}
+
 #[test]
 fn loren_constant_bindings_ignore_padding_and_accept_empty_updates() {
     let data = [0x300000001, 3, 0x200000001, 0xffffffff00000003];
@@ -1911,8 +1957,8 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool, 
         }
         if binding(op) {
             with_state(list, |host, s| {
-                bind(s, op, w);
-                let extra = binding_tail(&mut words, calls, |op, w| bind(s, op, w));
+                bind(host, s, op, w);
+                let extra = binding_tail(&mut words, calls, |op, w| bind(host, s, op, w));
                 grouped += extra;
                 calls += extra;
                 if let Some((op, args)) = finish_binding(&mut words, calls) {
@@ -1957,7 +2003,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool, 
                     super::barrier_groups(list, n as u32, std::ptr::null());
                     continue;
                 }
-                let mut groups: Vec<Group> = Vec::with_capacity(n);
+                let mut groups = smallvec::SmallVec::<[Group; 4]>::with_capacity(n);
                 let mut from = 2 + n;
                 for k in 0..n {
                     let head = w[2 + k];
@@ -1972,11 +2018,6 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool, 
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
             HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
-            VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
             TARGETS => {
                 let mut handles = [0u64; 8];
                 let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;

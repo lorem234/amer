@@ -935,6 +935,28 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
     const NVI dstBlockX = NVI(NIS_BLOCK_WIDTH * blockIdx.x);
     const NVI dstBlockY = NVI(NIS_BLOCK_HEIGHT * blockIdx.y);
 
+#if LOREN_NIS_CENTER
+    // One thread per output pixel. Keep the centre colour in a register
+    // across the existing group barrier. Only the two-pixel border of
+    // this tile needs extra samples for the 5x5 directional filter.
+    const int2 pixel = int2(threadIdx % 16, threadIdx / 16);
+    const int2 origin = int2(dstBlockX, dstBlockY);
+    const float2 norm = float2(kSrcNormX, kSrcNormY);
+    const float4 centre = NVTEX_SAMPLE(in_texture, samplerLinearClamp, (origin + pixel + 0.5f) * norm);
+    shPixelsY[pixel.y + 2][pixel.x + 2] = getY(centre.xyz);
+    if (threadIdx < 144)
+    {
+        // The first 80 lanes cover top and bottom, including corners.
+        // The next 64 cover both sides of the remaining sixteen rows.
+        int2 edge;
+        if (threadIdx < 80)
+            edge = int2(threadIdx % 20, threadIdx / 20 + (threadIdx >= 40 ? 16 : 0));
+        else
+            edge = int2((threadIdx % 4) + (threadIdx % 4 >= 2 ? 16 : 0), (threadIdx - 80) / 4 + 2);
+        float2 uv = (origin + edge - 2 + 0.5f) * norm;
+        shPixelsY[edge.y][edge.x] = getY(NVTEX_SAMPLE(in_texture, samplerLinearClamp, uv).xyz);
+    }
+#else
     // fill in input luma tile in batches of 2x2 pixels
     // we use texture gather to get extra support necessary
     // to compute 2x2 edge map outputs too
@@ -966,9 +988,15 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
         }
     }
 
+#endif
     GroupMemoryBarrierWithGroupSync();
 
+#if LOREN_NIS_CENTER
+    if (any(origin + pixel >= int2(kOutputViewportWidth, kOutputViewportHeight))) return;
+    const NVI k = NVI(threadIdx);
+#else
     for (NVI k = NVI(threadIdx); k < NIS_BLOCK_WIDTH * NIS_BLOCK_HEIGHT; k += NIS_THREAD_GROUP_SIZE)
+#endif
     {
         const NVI2 pos = NVI2(NVU(k) % NVU(NIS_BLOCK_WIDTH), NVU(k) / NVU(NIS_BLOCK_WIDTH));
 
@@ -1011,7 +1039,11 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
             NVF2 uv = NVTEX_SAMPLE(in_texture_uv, samplerLinearClamp, coord);
             NVF4 op = NVF4(YUVtoRGB(NVF3(y, uv)), 1.0f);
 #else
+#if LOREN_NIS_CENTER
+            NVF4 op = centre;
+#else
             NVF4 op = NVTEX_SAMPLE(in_texture, samplerLinearClamp, coord);
+#endif
 #endif
             const NVF4 orig = op;
 #if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR

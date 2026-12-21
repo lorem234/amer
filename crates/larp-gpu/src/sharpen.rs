@@ -17,7 +17,7 @@
 //! # The pass ([`record`])
 //!
 //! NVIDIA's sources (Image Scaling SDK 1.0.3, MIT: `nis/LICENSE.txt`),
-//! unchanged, `NVSharpen` with the options NVIDIA's `NISOptimizer` gives
+//! with a tiled input path for Loren, `NVSharpen` with the options NVIDIA's `NISOptimizer` gives
 //! sharpening alone on its own cards (DLSS runs on no other), compiled by
 //! `D3DCompile` at the first pass (`crate::host::compile`, cs_5_1; NIS's
 //! HLSL 5 path takes both compilers it may be, Microsoft's and Wine's
@@ -82,6 +82,13 @@ const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
 /// 32 by 32 pixels to a group of 128 threads.
 const BLOCK: u32 = 32;
 const THREADS: u32 = 128;
+// One colour per lane, plus two luma pixels around each side of a tile.
+const TILE: u32 = 16;
+
+struct Kernel {
+    state: ID3D12PipelineState,
+    block: u32,
+}
 
 /// Views in our heap, used as a ring: a pass writes two (our texture's
 /// shader view, the output's unordered access view), which last until its
@@ -187,12 +194,14 @@ fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
 
 /// The shader's source: NIS's options ahead of its main file, its header
 /// in the place the main file includes it.
-fn source(hdr: bool) -> String {
+fn source(hdr: bool, tiled: bool) -> String {
+    let (block, threads) = if tiled { (TILE, TILE * TILE) } else { (BLOCK, THREADS) };
     let options = format!(
-        "#define NIS_SCALER 0\n#define NIS_HDR_MODE {}\n#define NIS_CLAMP_OUTPUT {}\n#define NIS_BLOCK_WIDTH {BLOCK}\n\
-         #define NIS_BLOCK_HEIGHT {BLOCK}\n#define NIS_THREAD_GROUP_SIZE {THREADS}\n",
+        "#define NIS_SCALER 0\n#define NIS_HDR_MODE {}\n#define NIS_CLAMP_OUTPUT {}\n#define NIS_BLOCK_WIDTH {block}\n\
+         #define NIS_BLOCK_HEIGHT {block}\n#define NIS_THREAD_GROUP_SIZE {threads}\n#define LOREN_NIS_CENTER {}\n",
         u8::from(hdr),
-        u8::from(!hdr)
+        u8::from(!hdr),
+        u8::from(tiled)
     );
     options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
 }
@@ -207,7 +216,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
+    pipelines: [OnceLock<Option<Kernel>>; 2],
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -296,18 +305,28 @@ impl Pass {
     }
 
     /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
-    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&ID3D12PipelineState> {
+    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&Kernel> {
         self.pipelines[usize::from(hdr)]
             .get_or_init(|| {
-                let made = self.make(device, hdr);
-                made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
+                if crate::play_profile::enabled() && std::env::var("LARP_NIS_TILE").as_deref() != Ok("0") {
+                    match self.make(device, hdr, true) {
+                        Ok(state) => {
+                            tracing::info!(hdr, "DLSS sharpening: reusing centre samples in 16x16 tiles");
+                            return Some(Kernel { state, block: TILE });
+                        }
+                        Err(e) => tracing::warn!("DLSS sharpening: using standard NIS after tiled pipeline failed ({e})"),
+                    }
+                }
+                self.make(device, hdr, false)
+                    .map(|state| Kernel { state, block: BLOCK })
+                    .map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
             })
             .as_ref()
     }
 
-    fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, hdr: bool, tiled: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
+        let code = crate::host::compile(&source(hdr, tiled), s!("main"), s!("cs_5_1"))?;
         // SAFETY: the description points at the live code and root
         // signature through the call.
         unsafe {
@@ -403,7 +422,7 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 // another thread must never leave a successful evaluation without an output.
 pub(crate) struct Prepared {
     pass: &'static Pass,
-    pipeline: &'static ID3D12PipelineState,
+    pipeline: &'static Kernel,
     output: ID3D12Resource,
     copy: ID3D12Resource,
     desc: D3D12_RESOURCE_DESC,
@@ -521,10 +540,10 @@ fn dispatch(list: &HostList, state: &mut crate::draw::State, p: Prepared, direct
         }
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(pipeline);
+        l.SetPipelineState(&pipeline.state);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
-        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        l.Dispatch(width.div_ceil(pipeline.block), height.div_ceil(pipeline.block), 1);
     }
     if !direct { list.keep(&copy); }
     state.after_foreign(list);
@@ -573,6 +592,17 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod nis_tests {
     use super::*;
+    #[test]
+    fn loren_nis_kernels_compile_for_both_colour_modes() {
+        use windows::core::s;
+        for hdr in [true, false] {
+            for tiled in [true, false] {
+                let src = source(hdr, tiled);
+                assert!(crate::host::compile(&src, s!("main"), s!("cs_5_1")).is_ok());
+            }
+        }
+    }
+
     #[test]
     fn direct_ngx_requires_full_single_uav() {
         let size = [1920, 1080];

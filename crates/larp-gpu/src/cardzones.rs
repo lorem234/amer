@@ -1,7 +1,8 @@
 //! Where the card's time goes: as zones in the profiler (builds that are
 //! its client, `larp_tracy::ON`), and in any build with
 //! `LARP_CARD_TIMES` set as sums by what ran, printed with the frame
-//! line ([`report`]). Nothing otherwise.
+//! line (report). Loren also samples selected lists without turning on
+//! the full tracing, queue gap accounting, or CPU instrumentation.
 //!
 //! A host list recorded while a profiler is connected, or with the sums
 //! on, takes a timestamp
@@ -127,7 +128,45 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
-/// Whether lists take timestamps at all in this run.
+/// Capture whole command lists at a low rate. Decide once, before the
+/// first mark. A recording may span many presents and may be discarded.
+/// Explicit card timing (including an explicit "0") always takes precedence.
+#[inline]
+pub(crate) fn sampling() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| !larp_tracy::ON && crate::play_profile::enabled()
+        && std::env::var_os("LARP_CARD_TIMES").is_none()
+        && std::env::var("LARP_PASS_SAMPLES").as_deref() != Ok("0"))
+}
+
+// A real mark key is always odd. Skipping a list never allocates a heap.
+const SKIP: u64 = 2;
+const STRIDE: u64 = 67;
+static RECORDINGS: AtomicU64 = AtomicU64::new(0);
+static FG_RECORDINGS: AtomicU64 = AtomicU64::new(0);
+
+// Retain only a small set of reusable readbacks, rather than a committed
+// buffer on every host list ever sampled in a long session. The FG owner
+// uses its own smaller heap and does not participate.
+static SAMPLE_SPARES: Mutex<Vec<Marks>> = Mutex::new(Vec::new());
+const KEEP_SAMPLES: usize = 16;
+
+fn selected(counter: &AtomicU64) -> bool {
+    counter.fetch_add(1, Ordering::Relaxed) % STRIDE == 0
+}
+
+#[test]
+fn loren_sparse_timing_keeps_queues_independent() {
+    let lists = AtomicU64::new(0);
+    let fg = AtomicU64::new(0);
+    assert_eq!((0..STRIDE * 4).filter(|_| selected(&lists)).count(), 4);
+    assert!(selected(&fg));
+    assert!(!selected(&fg));
+    assert!(selected(&lists));
+    assert_eq!(SKIP & 1, 0);
+}
+
+/// Whether the full profiler or continuous timing is enabled.
 #[inline(always)]
 pub fn on() -> bool {
     larp_tracy::ON || times()
@@ -136,7 +175,7 @@ pub fn on() -> bool {
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() || sampling()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
@@ -227,13 +266,23 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        if !on() {
+        if !on() && !sampling() {
             return;
         }
-        self.key.store(0, Ordering::Relaxed);
+        let old = self.key.swap(0, Ordering::Relaxed);
+        if old == SKIP || old == 0 {
+            return;
+        }
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
+        // Reset is only after the last submission finished or a list was
+        // discarded unsent. A live recording never shares its query heap.
+        if sampling() && m.stamps.as_ref().is_some_and(|s| s.count == limit() as u32 + 2) {
+            let old = std::mem::take(&mut *m);
+            let mut spare = SAMPLE_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+            if spare.len() < KEEP_SAMPLES { spare.push(old); }
+        }
     }
 }
 
@@ -284,12 +333,18 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
+    let previous = list.zones.key.load(Ordering::Relaxed);
+    if previous == SKIP { return; }
     if !on() {
-        return;
+        if !sampling() { return; }
+        if previous == 0 && !selected(&RECORDINGS) {
+            list.zones.key.store(SKIP, Ordering::Relaxed);
+            return;
+        }
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    if list.zones.key.load(Ordering::Relaxed) != key {
+    if previous != key {
         marked(&list.list, &list.zones, key, scope, name());
     }
 }
@@ -311,7 +366,12 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        if sampling() && m.stamps.is_none()
+            && let Some(spare) = SAMPLE_SPARES.lock().unwrap_or_else(|e| e.into_inner()).pop()
+        {
+            *m = spare;
+        }
+        m.on = times() || sampling() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -335,7 +395,7 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
-    if !on() {
+    if list.zones.key.load(Ordering::Relaxed) & 1 == 0 {
         return;
     }
     close_on(&list.list, &list.zones);
@@ -482,14 +542,18 @@ pub(crate) struct OwnerLanded {
 }
 
 impl OwnerLanded {
+    pub(crate) fn active(&self) -> bool {
+        self.zones.key.load(Ordering::Relaxed) != 0
+    }
+
     /// At the start of `list`, open: its first timestamp, under `name`.
     /// The marks of a run before it that did not land ([`Self::landed`])
     /// are dropped.
     pub(crate) fn begin(&mut self, list: &ID3D12GraphicsCommandList, name: &'static str) {
-        if !times() {
+        self.zones.reset();
+        if !times() && !(sampling() && selected(&FG_RECORDINGS)) {
             return;
         }
-        self.zones.reset();
         {
             let mut m = self.zones.marks();
             if m.stamps.is_none() {
@@ -508,7 +572,7 @@ impl OwnerLanded {
     /// took no timestamp; a mark past [`OWNER_LANDED_MARKS`] is not taken
     /// but counted ([`FULL`]).
     pub(crate) fn mark(&self, list: &ID3D12GraphicsCommandList, name: &'static str) {
-        if !times() {
+        if !self.active() {
             return;
         }
         let key = key(name);
@@ -529,18 +593,18 @@ impl OwnerLanded {
     /// Before `list` is closed and sent to the graphics queue, behind
     /// everything recorded into it: [`close`] for it, and how it is sent.
     pub(crate) fn close(&mut self, host: &crate::host::Host, list: &ID3D12GraphicsCommandList) {
-        if !times() {
+        if !self.active() {
             return;
         }
         close_on(list, &self.zones);
-        if self.zones.marks().closed != 0 {
+        if times() && self.zones.marks().closed != 0 {
             self.sent = Sending::now(host, crate::queues::GRAPHICS);
         }
     }
 
     /// The list was closed and not sent after all: nothing of it lands.
     pub(crate) fn not_sent(&mut self) {
-        if times() {
+        if self.active() {
             self.zones.reset();
         }
     }
@@ -549,7 +613,7 @@ impl OwnerLanded {
     /// signalled behind it: [`landed`] for it, once for each run. Lists of
     /// one owner land in the order they ran.
     pub(crate) fn landed(&mut self) {
-        if !times() {
+        if !self.active() {
             return;
         }
         landed_on(crate::queues::GRAPHICS, &self.zones, self.sent);
@@ -735,7 +799,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
-    if !on() {
+    if list.zones.key.load(Ordering::Relaxed) & 1 == 0 {
         return;
     }
     landed_on(queue, &list.zones, sent);
@@ -758,6 +822,12 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if sampling() {
+        // Only completed list spans. The time between sampled lists
+        // includes unsampled work and must never be counted as idle.
+        sum(queue, &m.marks, t);
+        return;
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -986,6 +1056,28 @@ fn between(queue: usize, late: u64) -> Gaps {
     gaps
 }
 
+// Sampled totals aren't per-frame costs. Counts and peak times separate
+// frequent cheap work from individually expensive passes. Queues overlap.
+fn report_samples() {
+    let clipped = FULL.swap(0, Ordering::Relaxed);
+    for queue in 0..2 {
+        let Some(sums) = take_sums(queue) else { continue };
+        let Some((_, hz)) = crate::host::host_if_initialized().and_then(|h| h.queue_clock(queue)) else { continue };
+        if hz == 0 { continue; }
+        let mut top: Vec<_> = sums.marks.into_iter().collect();
+        top.sort_unstable_by_key(|(_, span)| std::cmp::Reverse(span.ticks));
+        let ms = |ticks: u64| ticks as f64 * 1000.0 / hz as f64;
+        let mut passes = Vec::new();
+        for (i, (name, span)) in top.iter().enumerate() {
+            if i < 8 || name.starts_with("layer:") {
+                passes.push(format!("{name}={}/{:.3}/{:.3}", span.stretches, ms(span.ticks), ms(span.longest)));
+            }
+        }
+        tracing::info!(queue, clipped, stride = STRIDE,
+            "sampled GPU passes (count/total_ms/max_ms): {}", passes.join(" | "));
+    }
+}
+
 /// With `LARP_CARD_TIMES`, behind the frame line: the card's time since
 /// the last report by what ran, over the frames presented since. Per queue the sum of all
 /// stretches a frame and the marks full lists did not take; then the
@@ -998,6 +1090,10 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
 pub(crate) fn report() {
+    if sampling() {
+        report_samples();
+        return;
+    }
     if !times() {
         return;
     }
@@ -1268,8 +1364,8 @@ mod owner_landed_tests {
     #[test]
     #[ignore = "requires a D3D12 device and LARP_CARD_TIMES=1"]
     fn a_list_its_owner_lands_is_summed_stretch_by_stretch_under_its_names() {
-        if !times() {
-            eprintln!("skipped: LARP_CARD_TIMES is not set, so no list takes timestamps");
+        if !times() && !sampling() {
+            eprintln!("skipped: no GPU timestamps selected");
             return;
         }
         let host = crate::host::host().expect("a D3D12 device");
@@ -1329,12 +1425,24 @@ mod owner_landed_tests {
 
         // A run that is not landed: the list's next run drops its marks.
         open();
+        if sampling() { FG_RECORDINGS.store(0, Ordering::Relaxed); }
         marks.begin(&list, UNLANDED);
         marks.close(host, &list);
         run(2);
 
         // Work behind the first mark; the same name again is no mark; a
         // second landing of one run adds nothing.
+        if sampling() {
+            // A skipped list after a recorded one must not reuse its marks.
+            open();
+            marks.begin(&list, UNSENT);
+            assert!(!marks.active());
+            marks.mark(&list, REFUSED);
+            marks.close(host, &list);
+            // SAFETY: the skipped list is open.
+            unsafe { list.Close().unwrap() };
+            FG_RECORDINGS.store(0, Ordering::Relaxed);
+        }
         open();
         marks.begin(&list, SECOND);
         copies();
@@ -1345,6 +1453,7 @@ mod owner_landed_tests {
         marks.landed();
 
         // A list closed and not sent lands nothing.
+        if sampling() { FG_RECORDINGS.store(0, Ordering::Relaxed); }
         open();
         marks.begin(&list, UNSENT);
         marks.close(host, &list);
