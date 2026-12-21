@@ -53,6 +53,10 @@ fn benchmark_submit_capacity_with_real_commands() {
 // of the marker, independent of the machine's clock and disk. A previous
 // large read leaves the title lane ahead in the byte-weighted rotation.
 fn polled_burst(reads: usize, lead: u64, age_ms: u64, poll: bool) -> (usize, usize) {
+    polled_burst_sized(reads, lead, age_ms, poll, 32 << 10)
+}
+
+fn polled_burst_sized(reads: usize, lead: u64, age_ms: u64, poll: bool, size: u32) -> (usize, usize) {
     let array = status_array_for_test(1);
     let mut lanes = test_lanes(64 << 20);
     let mut bulk = Lane::new(0, 512);
@@ -64,7 +68,7 @@ fn polled_burst(reads: usize, lead: u64, age_ms: u64, poll: bool) -> (usize, usi
     let mut title = Lane::new(0, 512);
     title.clock = lead;
     for _ in 0..reads {
-        title.unsubmitted.push(Command::Read(test_req(32 << 10, 0), None, StreamKind::Title));
+        title.unsubmitted.push(Command::Read(test_req(size, 0), None, StreamKind::Title));
     }
     title.unsubmitted.push(test_status(array, 0));
     lanes.lanes.insert(2, title);
@@ -141,4 +145,17 @@ fn loren_burst_only_helps_older_polled_dependencies() {
     assert!(textures * 100 < bulk * 113);
     assert_eq!(polled_burst(48, 8 << 20, 250, false), (normal, bulk));
     assert_eq!(polled_burst(49, 8 << 20, 250, true).0, 73);
+}
+
+#[test]
+fn loren_small_polled_reads_improve_completion_with_bounded_texture_cost() {
+    for count in BURST_TAIL + 1..=SMALL_TAIL {
+        let (normal, bulk) = polled_burst_sized(count, 8 << 20, 250, false, 8192);
+        let (early, textures) = polled_burst_sized(count, 8 << 20, 250, true, 8192);
+        println!("reads={count} marker rounds {normal} -> {early}, mean texture round {:.2} -> {:.2}",
+            bulk as f64 / 384., textures as f64 / 384.);
+        assert!(early < normal);
+        assert!(textures * 100 < bulk * 113);
+        assert_eq!(polled_burst_sized(count, 8 << 20, 250, true, 8193).0, normal);
+    }
 }

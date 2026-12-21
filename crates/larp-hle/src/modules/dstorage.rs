@@ -515,13 +515,13 @@ const MAX_HOL_BYPASS: usize = 4;
 const POLLED_TAIL: usize = 32;
 const POLLED_WAIT_MS: u128 = 34;
 // A larger dependency can be stuck behind newer bulk work after a
-// large read advances its byte clock. Polls on title streams can be
-// synchronous dependencies. After three frames of relative delay let
-// a small read catch up, then reserve a full six-worker round for normal
-// weighted service. Large bulk batches still cannot jump the queue.
-const BURST_WEIGHTED_STARTS: u8 = 6;
-const BURST_TAIL: usize = POLLED_TAIL * 3;
-const BURST_GAP_MS: u128 = 100;
+// large read advances its byte clock. Keep the two-round cooldown and
+// the normal tail for texture-sized requests. Only extend the tail for
+// small title reads (at most 8 KiB compressed and 32 KiB decoded).
+const BURST_WEIGHTED_STARTS: u8 = 12;
+const BURST_TAIL: usize = POLLED_TAIL + 16;
+const SMALL_TAIL: usize = BURST_TAIL + 6;
+const BURST_GAP_MS: u128 = 150;
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -903,7 +903,8 @@ impl Lanes {
                 // Sequence numbers span lanes. Probe the boundaries directly,
                 // never scan a whole batch under the lock.
                 let before = |i| lane.reads.get(i).is_some_and(|r| r.0 < *marker);
-                if before(BURST_TAIL) { return None; }
+                let small = req.source_size <= 8 << 10 && req.destination_size <= 32 << 10;
+                if before(if small { SMALL_TAIL } else { BURST_TAIL }) { return None; }
                 let polled = status.entry().polled.load(Ordering::Relaxed);
                 let title = polled && *kind == StreamKind::Title && req.destination_size <= 1 << 20;
                 let (rank, left) = if before(4) {
@@ -2414,7 +2415,7 @@ mod queue_tests {
 
     #[test]
     fn loren_delayed_poll_can_make_progress_without_starving_another_lane() {
-        for (count, age, first) in [(64, 160, 2), (64, 60, 1), (BURST_TAIL + 1, 160, 1)] {
+        for (count, age, first) in [(SMALL_TAIL, 250, 2), (SMALL_TAIL, 60, 1), (SMALL_TAIL + 1, 250, 1)] {
             let array = status_array_for_test(1);
             let mut lanes = test_lanes(16 << 20);
             let mut title = Lane::new(0, 128);
