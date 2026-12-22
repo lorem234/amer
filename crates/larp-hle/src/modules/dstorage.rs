@@ -730,7 +730,7 @@ fn depth_now() -> (usize, usize) {
 
 /// Keep two workers in the background even during a long queue. The second
 /// pair only competes with rendering after roughly two missed 30 Hz frames,
-/// then falls back before the primary pair. No worker goes above normal.
+/// then falls back before the primary pair. ([`overdue`] reads go further.)
 fn normal_priority(index: usize, normal: bool, age_ms: u128) -> bool {
     let (raise, lower) = match index {
         0 | 1 => (8, 2),
@@ -740,11 +740,44 @@ fn normal_priority(index: usize, normal: bool, age_ms: u128) -> bool {
     age_ms >= if normal { lower } else { raise }
 }
 
-fn set_storage_priority(normal: bool) -> bool {
+/// Whether reads have waited so long that the player sees it: roads and cars
+/// stay at their lowest detail while driving. In play with waits above 0.5 s
+/// the workers used 0.6 processors and queued for at least another 1.0, all
+/// of it behind less urgent work. Until the queue has caught up, four workers
+/// go one step above normal: still below the title's job threads and the
+/// translation workers, which make the frame. The last pair goes to normal,
+/// since a read it holds in the background delays the marker behind it.
+fn overdue(was: bool, age_ms: u128) -> bool {
+    age_ms >= if was { 34 } else { 100 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum StoragePriority {
+    Background,
+    Normal,
+    Overdue,
+}
+
+fn storage_priority(index: usize, now: StoragePriority, late: bool, animation: bool, age_ms: u128) -> StoragePriority {
+    if late {
+        if index < 4 { StoragePriority::Overdue } else { StoragePriority::Normal }
+    } else if normal_priority(index, now >= StoragePriority::Normal, age_ms) || (index < 4 && animation && age_ms >= 16) {
+        StoragePriority::Normal
+    } else {
+        StoragePriority::Background
+    }
+}
+
+fn set_storage_priority(to: StoragePriority) -> bool {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
+        THREAD_PRIORITY_NORMAL,
     };
-    let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    let priority = match to {
+        StoragePriority::Background => THREAD_PRIORITY_BELOW_NORMAL,
+        StoragePriority::Normal => THREAD_PRIORITY_NORMAL,
+        StoragePriority::Overdue => THREAD_PRIORITY_ABOVE_NORMAL,
+    };
     // SAFETY: only this storage worker, using its pseudo-handle.
     unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
 }
@@ -752,7 +785,12 @@ fn set_storage_priority(normal: bool) -> bool {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, index: usize) {
     crate::modules::placement::slow_thread();
-    let mut normal = !set_storage_priority(false);
+    let mut priority = if set_storage_priority(StoragePriority::Background) {
+        StoragePriority::Background
+    } else {
+        StoragePriority::Normal
+    };
+    let mut late = false;
     let profile = larp_gpu::play_profile::enabled();
     let mut lanes = scheduler.lock();
     loop {
@@ -761,14 +799,17 @@ fn work(scheduler: &'static Scheduler, index: usize) {
             continue;
         };
         drop(lanes);
-        if index < 2 || (profile && index < 4) {
+        if index < 2 || profile {
             let age = job.queued.age_ms();
-            let wanted = normal_priority(index, normal, age)
-                || (index < 4 && job.kind == StreamKind::Animation && age >= 16);
-            if wanted != normal && set_storage_priority(wanted) {
-                normal = wanted;
+            late = profile && overdue(late, age);
+            let wanted = storage_priority(index, priority, late, job.kind == StreamKind::Animation, age);
+            if wanted != priority && set_storage_priority(wanted) {
+                priority = wanted;
             }
-            if normal && profile {
+            if priority == StoragePriority::Overdue {
+                larp_gpu::play_profile::OVERDUE_READS.fetch_add(1, Ordering::Relaxed);
+            }
+            if priority >= StoragePriority::Normal && profile {
                 larp_gpu::play_profile::NORMAL_READS.fetch_add(1, Ordering::Relaxed);
                 if index >= 2 {
                     larp_gpu::play_profile::BACKLOG_READS.fetch_add(1, Ordering::Relaxed);
@@ -2366,6 +2407,41 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(test_req(source_size, 0), None, StreamKind::Title));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn loren_overdue_reads_are_raised_until_the_queue_catches_up() {
+        use StoragePriority::*;
+        assert!(!overdue(false, 99));
+        assert!(overdue(false, 100));
+        assert!(overdue(true, 34));
+        assert!(!overdue(true, 33));
+        for index in 0..8 {
+            let late = storage_priority(index, Background, true, false, 500);
+            assert_eq!(late, if index < 4 { Overdue } else { Normal });
+            // Caught up: back to the ordinary rules, from any level.
+            assert_eq!(storage_priority(index, late, false, false, 1), Background);
+            let usual = if normal_priority(index, true, 20) { Normal } else { Background };
+            assert_eq!(storage_priority(index, late, false, false, 20), usual);
+        }
+        assert_eq!(storage_priority(3, Background, false, true, 16), Normal);
+        assert_eq!(storage_priority(4, Background, false, true, 16), Background);
+    }
+
+    #[test]
+    fn loren_storage_priority_reaches_only_the_calling_thread() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        // SAFETY: the pseudo-handle refers to the calling thread.
+        let own = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let before = own();
+        let seen = std::thread::spawn(move || {
+            [StoragePriority::Background, StoragePriority::Normal, StoragePriority::Overdue].map(|p| {
+                assert!(set_storage_priority(p));
+                own()
+            })
+        });
+        assert_eq!(seen.join().unwrap(), [-1, 0, 1]);
+        assert_eq!(own(), before);
     }
 
     #[test]
