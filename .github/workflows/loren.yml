@@ -186,6 +186,15 @@ jobs:
               $normal.ContainsKey('LARP_SERIES_S_30') -or $normal['LARP_THIN_EARLY_PRIORITY'] -ne '1') {
               throw 'Normal Play scheduling or editable settings mismatch'
           }
+          $recording = $type.GetMethod('ApplyRecordingThreads', [Reflection.BindingFlags]'NonPublic, Static')
+          if ($normal.ContainsKey('LARP_SUBRENDER_WORKERS')) { throw 'Scheduling changed the recording threads' }
+          $before = $normal.Count
+          $recording.Invoke($null, [object[]]@($normal,'8'))
+          if ($normal.Count -ne $before) { throw 'Default recording threads changed the launch' }
+          $recording.Invoke($null, [object[]]@($normal,'5'))
+          if ($normal['LARP_SUBRENDER_WORKERS'] -ne '5' -or $normal.Count -ne $before + 1) { throw 'Five recording threads not requested' }
+          $recording.Invoke($null, [object[]]@($normal,'8'))
+          if ($normal.ContainsKey('LARP_SUBRENDER_WORKERS')) { throw 'Recording threads kept after switching back' }
           $direct = $vars
           $vars = [Collections.Generic.Dictionary[string,string]]::new()
           $vars['LARP_LAUNCHER_F10'] = 'managed'
@@ -228,6 +237,14 @@ jobs:
             $cfg = $configType.GetMethod('Load').Invoke($null, [object[]]@($cfgPath,$gpu,$native))
             if ($cfg.Upscaler -ne 'fsr' -or $cfg.UpscalerScale -ne '0.58' -or $cfg.FrameGen -ne 'off' -or
                 $cfg.Prompts -ne 'xbox') { throw 'F10 edits failed to persist across launcher loads' }
+          }
+          foreach ($case in @('',''),@('recording_threads = 5','5'),@('recording_threads = 7','8')) {
+            Set-Content -Encoding ASCII "$dir/recording.ini" @('prompts = xbox', $case[0])
+            $want = if ($case[1]) { $case[1] } else { '8' }
+            $cfg = $configType.GetMethod('Load').Invoke($null, [object[]]@("$dir/recording.ini",$gpu,$native))
+            $cfg.Save("$dir/recording.ini")
+            $cfg = $configType.GetMethod('Load').Invoke($null, [object[]]@("$dir/recording.ini",$gpu,$native))
+            if ($cfg.RecordingThreads -ne $want) { throw "Recording threads $($cfg.RecordingThreads), wanted $want" }
           }
           Copy-Item launcher/Play-Series-S-30.cmd,dist/AmerLoren.exe $dir
           New-Item -ItemType File -Path "$dir/bin/larp-loren.exe","$dir/bin/dlss/nvngx_dlss.dll","$dir/game_scarlett_master.exe" | Out-Null

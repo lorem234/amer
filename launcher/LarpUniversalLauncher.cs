@@ -550,6 +550,8 @@ namespace AmerLauncher
         public bool NoTearing = false;
         public bool HdrOutput = false;
         public bool StrictTiledAlias = false;
+        // 8: the runtime's own default. 5: the title's own count.
+        public string RecordingThreads = "8";
         public bool DualSense = false;
         public bool Trainer = false;
 
@@ -651,6 +653,7 @@ namespace AmerLauncher
                         case "no_tearing": c.NoTearing = b; break;
                         case "hdr_output": c.HdrOutput = b; break;
                         case "strict_tiled_alias": c.StrictTiledAlias = b; break;
+                        case "recording_threads": c.RecordingThreads = v == "5" ? "5" : "8"; break;
                         case "dualsense": c.DualSense = b; break;
                         case "trainer": c.Trainer = b; break;
                     }
@@ -702,6 +705,7 @@ namespace AmerLauncher
             sb.AppendLine("no_tearing = " + (NoTearing ? "1" : "0"));
             sb.AppendLine("hdr_output = " + (HdrOutput ? "1" : "0"));
             sb.AppendLine("strict_tiled_alias = " + (StrictTiledAlias ? "1" : "0"));
+            sb.AppendLine("recording_threads = " + RecordingThreads);
             sb.AppendLine("dualsense = " + (DualSense ? "1" : "0"));
             sb.AppendLine("trainer = " + (Trainer ? "1" : "0"));
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
@@ -1565,7 +1569,7 @@ namespace AmerLauncher
         private TextBox _txtAdvSearch;
         private readonly List<SettingRowPanel> _iniRows = new List<SettingRowPanel>();
         private readonly Dictionary<string, AccentButton> _advCatButtons = new Dictionary<string, AccentButton>();
-        private SegmentedControl _segConsole, _segDisplayMode, _segForceAf, _segAfterLaunch;
+        private SegmentedControl _segConsole, _segDisplayMode, _segForceAf, _segAfterLaunch, _segRecordingThreads;
         private ModernDropdown _ddStreamBudget;
         private ToggleSwitch _tgOpt6Gb, _tgOpt8Gb, _tgRt, _tgSkipIntro, _tgHdr, _tgForce60, _tgNoTearing, _tgTrainer, _tgStrictAlias;
         private Label _lblGameDirVal, _lblNvHeapVal, _lblPagefileVal, _lblDiskVal, _lblAdvUpdateVal;
@@ -2124,6 +2128,7 @@ namespace AmerLauncher
             _tgNoTearing = new ToggleSwitch(_dpi);
             _tgTrainer = new ToggleSwitch(_dpi);
             _tgStrictAlias = new ToggleSwitch(_dpi);
+            _segRecordingThreads = new SegmentedControl(new[] { "8", "5" }, _dpi);
 
             AddRow(flp, "GPU Mode", "Auto picks Standard (RTX/RX 6000+), No-RT (GTX 16xx), or Legacy (GTX 10xx + meshemu).", _ddGpuMode);
             AddRow(flp, "Ray Tracing", "ON: full DXR 1.1 ray tracing (larp-loren.exe). OFF: No-RT mode via larp-loren-legacy.exe (higher FPS, lighter lighting/reflection fidelity).", _tgRt);
@@ -2150,6 +2155,7 @@ namespace AmerLauncher
             AddRow(flp, "In-Game Trainer", "Enable trainer menu in F10 overlay.", _tgTrainer);
             AddRow(flp, "Stream Budget (MB)", "Streaming memory limit (Auto adapts dynamically).", _ddStreamBudget);
             AddRow(flp, "Water Halo Alias Fix", "Strict tiled memory aliasing for beach/water artifacts (uses more VRAM).", _tgStrictAlias);
+            AddRow(flp, "Recording Threads", "8 = default, async compute off. 5 = game's own count, async on. Next Play.", _segRecordingThreads);
 
             EventHandler sync = (s, e) =>
             {
@@ -2173,6 +2179,7 @@ namespace AmerLauncher
                 _cfg.NoTearing = _tgNoTearing.Checked;
                 _cfg.Trainer = _tgTrainer.Checked;
                 _cfg.StrictTiledAlias = _tgStrictAlias.Checked;
+                _cfg.RecordingThreads = _segRecordingThreads.SelectedValue;
                 _cfg.Reflex = _segReflex.SelectedValue;
                 _cfg.Sharpening = _ddSharpening.SelectedValue;
 
@@ -2212,6 +2219,7 @@ namespace AmerLauncher
             _tgNoTearing.CheckedChanged += sync;
             _tgTrainer.CheckedChanged += sync;
             _tgStrictAlias.CheckedChanged += sync;
+            _segRecordingThreads.SelectedChanged += sync;
 
             _subUp.Controls.Add(card);
         }
@@ -2805,6 +2813,7 @@ namespace AmerLauncher
                 _tgNoTearing.Checked = _cfg.NoTearing;
                 _tgTrainer.Checked = _cfg.Trainer;
                 _tgStrictAlias.Checked = _cfg.StrictTiledAlias;
+                _segRecordingThreads.SelectedValue = _cfg.RecordingThreads;
 
                 _segPrompts.SelectedValue = _cfg.Prompts;
                 _tgDualSense.Checked = _cfg.DualSense;
@@ -3263,6 +3272,15 @@ namespace AmerLauncher
             }
         }
 
+        // The runtime records on eight title threads unless told otherwise, and
+        // turns the title's async compute off to do so. Five leaves both as the
+        // title has them. At eight nothing is set, as before this switch.
+        internal static void ApplyRecordingThreads(Dictionary<string, string> env, string threads)
+        {
+            if (threads == "5") env["LARP_SUBRENDER_WORKERS"] = "5";
+            else env.Remove("LARP_SUBRENDER_WORKERS");
+        }
+
         private static void ApplyStorageDefaults(Dictionary<string, string> env, int processors)
         {
             env["LARP_DSTORAGE_WORKERS"] = Math.Max(2, Math.Min(4, processors / 3)).ToString(CultureInfo.InvariantCulture);
@@ -3684,6 +3702,7 @@ namespace AmerLauncher
                     ApplyScheduling(env, _logicalCores, cpu);
                     if (effMode == "Standard" && effVram == "Off" && _cfg.Console == "series-s" && SeriesSUsesDlssFg())
                         ApplySeriesS2xScheduling(env, _logicalCores, cpu);
+                    if (effMode == "Standard") ApplyRecordingThreads(env, _cfg.RecordingThreads);
                 }
             }
             args.Add("run");
