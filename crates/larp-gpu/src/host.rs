@@ -2654,6 +2654,16 @@ fn worked() -> u64 {
     WORKING[0].load(Ordering::Relaxed) + now
 }
 
+/// [`CARD_CLOCK_US`]'s idle time since the start, which no line takes.
+static CARD_IDLE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Totals since the start, for who compares stretches of a run (the speed
+/// test of `larp-hle`'s settings): the process's CPU time over all threads
+/// (100 ns), the card's idle time (microseconds) and the draws.
+pub fn work_totals() -> [u64; 3] {
+    [process_cpu_ticks().unwrap_or(0), CARD_IDLE_US.load(Ordering::Relaxed), crate::draw::drawn()]
+}
+
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
 fn stood(since: std::time::Instant) {
@@ -10570,7 +10580,9 @@ impl Host {
         let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let idle = since.elapsed().as_micros() as u64;
+                CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+                CARD_IDLE_US.fetch_add(idle, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             if clock.held_watched {

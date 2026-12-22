@@ -444,6 +444,15 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The speed test's key, F12 (`crate::settings::speedtest`). The title is
+/// not given the key.
+fn speed_test_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F12: u8 = 0x7B;
+    crate::settings::speedtest::key(keys.iter().any(|k| k.virtual_key == F12));
+    keys.retain(|k| k.virtual_key != F12);
+    keys
+}
+
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
@@ -946,7 +955,7 @@ impl Hub {
                 }
             }
             let typed = Instant::now();
-            // Poll only F10 in pad gameplay. The overlay can use the
+            // Poll only F10 and F12 in pad gameplay. The overlay can use the
             // keyboard while open, but the title must never receive it.
             let keys = if mouse::controls_mode() == mouse::ControlsMode::Pad && !crate::settings::menu_open() {
                 host::menu_toggle()
@@ -958,7 +967,7 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let keys = perf_key(keys);
+        let keys = speed_test_key(perf_key(keys));
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
@@ -1886,12 +1895,11 @@ mod host {
     }
 
     pub(super) fn menu_toggle() -> Vec<KeyState> {
-        // SAFETY: query only the overlay shortcut while our window has focus.
-        if focused() && unsafe { GetAsyncKeyState(0x79) } < 0 {
-            key_states(std::iter::once(0x79))
-        } else {
-            Vec::new()
+        if !focused() {
+            return Vec::new();
         }
+        // SAFETY: query only the menu's key and the speed test's while our window has focus.
+        key_states([0x79_u8, 0x7B].into_iter().filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0))
     }
 
     /// Keys held down while our process has focus, none without it.

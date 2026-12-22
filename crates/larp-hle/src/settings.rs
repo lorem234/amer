@@ -24,6 +24,7 @@ mod launcher;
 mod look;
 mod menu;
 mod share;
+pub mod speedtest;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -1242,6 +1243,7 @@ pub unsafe fn updating(manager: usize) {
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
+    speedtest::frame();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
