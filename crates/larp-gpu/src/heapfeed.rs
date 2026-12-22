@@ -963,6 +963,29 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
     }
 }
 
+/// What a title submission calls first, before any of its lists reaches the
+/// card: the front end copies there what it left of the announcements made
+/// before the submission.
+static BEFORE_LISTS: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what a title submission calls first.
+pub fn before_lists(call: fn()) {
+    let _ = BEFORE_LISTS.set(call);
+}
+
+/// Whether title submissions call something first.
+pub fn before_lists_set() -> bool {
+    BEFORE_LISTS.get().is_some()
+}
+
+/// A title submission begins.
+#[inline]
+pub(crate) fn lists_begin() {
+    if let Some(call) = BEFORE_LISTS.get() {
+        call();
+    }
+}
+
 /// The set of title address ranges `[from, to)` the card alone writes (the
 /// title's frame heaps 4 and 5) is now `ranges`: what an announcement holds
 /// there is refused ([`written`]). The hooks tell it at each frame flip.

@@ -13,12 +13,14 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
 use larp_hle::heapfeed::{self, Event};
 
+use crate::page_copies::{self, Piece};
+
 /// The build's table and the image's base, set before the first detour is
 /// placed.
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
 
 /// The functions as they were, one per hook, by the indices below.
-static ORIGINALS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
+static ORIGINALS: [AtomicUsize; 20] = [const { AtomicUsize::new(0) }; 20];
 const WRITEBACK: usize = 0;
 const FLIP: usize = 1;
 const ENQUEUE_LISTS: usize = 2;
@@ -38,6 +40,8 @@ const VIEW_FINISH: usize = 15;
 const MATERIAL_COPY_PARAM: usize = 16;
 #[cfg(feature = "diagnostics")]
 const HIT_RECORD: usize = 17;
+const CONTEXT_CLOSE: usize = 18;
+const COMPUTE_CLOSE: usize = 19;
 
 /// # Safety
 /// Slot `row` of [`ORIGINALS`] holds the function as it was, of type `F`
@@ -71,7 +75,8 @@ unsafe fn global<T: Copy>(address: usize) -> T {
 /// happen, since the start, by the indices below: a walk of a page chain longer than the
 /// pool has pages (stopped there); a page or a kept cursor outside the
 /// transient pool or its page (not marked); a page's mark below its
-/// cursor, so of an earlier lifetime of the page (ignored); the bytes by
+/// cursor or the note of its close above its mark, so of an earlier lifetime
+/// of the page (ignored); the bytes by
 /// which a context's cursor at the nested enqueue of a kick and of an end
 /// of phase stood below its cursor at the outer entry less the trim; the
 /// transient bytes allocated inside an async kick. And how often a
@@ -102,21 +107,32 @@ static FLIPS: AtomicU64 = AtomicU64::new(0);
 const WALK_GUARD: usize = 1 << 16;
 
 /// The transient pool as `transient_pool_init` made it, and per page the
-/// cursor its holder had at its last kick (0: none since its last release).
+/// cursor its holder had at its last kick (0: none since its last release)
+/// and where what the page holds begins, once its context has closed (0:
+/// not told, [`filled_from`]).
 struct Pool {
     base: usize,
     page: usize,
     marks: Box<[AtomicUsize]>,
+    filled: Box<[AtomicUsize]>,
 }
 
 impl Pool {
+    /// The page at `memory`, if it is one of the pool.
+    fn index(&self, memory: usize) -> Option<usize> {
+        let offset = memory.wrapping_sub(self.base);
+        (offset % self.page == 0 && offset / self.page < self.marks.len()).then_some(offset / self.page)
+    }
+
     /// The mark of the page at `memory`, if it is a page of the pool.
     fn mark(&self, memory: usize) -> Option<&AtomicUsize> {
-        let offset = memory.wrapping_sub(self.base);
-        if offset % self.page != 0 {
-            return None;
-        }
-        self.marks.get(offset / self.page)
+        Some(&self.marks[self.index(memory)?])
+    }
+
+    /// Where what the page at `memory` holds begins, as its context's close
+    /// told it, if it is a page of the pool.
+    fn filled(&self, memory: usize) -> Option<&AtomicUsize> {
+        Some(&self.filled[self.index(memory)?])
     }
 }
 
@@ -166,8 +182,8 @@ impl Marks {
         if base == 0 || page == 0 || count == 0 {
             return None;
         }
-        let marks = (0..count).map(|_| AtomicUsize::new(0)).collect();
-        let _ = self.pool.set(Pool { base, page, marks });
+        let [marks, filled] = [(); 2].map(|()| (0..count).map(|_| AtomicUsize::new(0)).collect());
+        let _ = self.pool.set(Pool { base, page, marks, filled });
         self.pool.get()
     }
 }
@@ -382,13 +398,16 @@ unsafe fn walk_pages(
 
 /// The pages on the freed chains of a batch's entries are final: each goes
 /// up whole, or below its mark if it was kicked (the bytes above went up
-/// at the kicks), and its mark is forgotten.
+/// at the kicks), and its mark is forgotten. Of a page whose context has
+/// closed only what the context took of it ([`closing`]).
 ///
 /// # Safety
 /// As [`walk_freed`].
 unsafe fn release_freed(t: &HeapEvents, image: usize, batch: usize) {
+    let mut pieces = Vec::new();
     // SAFETY: by the contract.
-    unsafe { walk_freed(t, image, batch, release_page) };
+    unsafe { walk_freed(t, image, batch, |pool, memory, page| pieces.extend(released_page(pool, memory, page))) };
+    page_copies::finished(&pieces);
 }
 
 /// What a keep-enqueue's context holds at its nested enqueue: its kept
@@ -432,15 +451,16 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
     let mut freed = Vec::new();
+    let mut pieces = Vec::new();
     // SAFETY: by the contract.
     unsafe {
         walk_freed(t, image, batch, |pool, memory, page| {
             freed.push(memory);
-            release_page(pool, memory, page);
+            pieces.extend(released_page(pool, memory, page));
         });
         walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page, Event::TransientRetired);
+                pieces.push(Piece { at: memory, len: page, event: Event::TransientRetired });
             }
         });
     }
@@ -451,15 +471,56 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
         && mark.load(Ordering::Acquire) == cursor
     {
-        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+        pieces.push(Piece { at: memory, len: cursor - memory, event: Event::TransientRetired });
     }
+    page_copies::finished(&pieces);
 }
 
-/// One released page at `memory`, `page` bytes.
-fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
+/// Where the bytes a context has taken of its page at `memory` begin, with
+/// its cursor at `cursor`: below the 4 KiB before the cursor's own (room for
+/// what the close itself takes, [`HeapEvents::context_close`]) nothing was
+/// handed out in this lifetime of the page, so no list reads it.
+fn filled_from(memory: usize, cursor: usize) -> usize {
+    const ROOM: usize = 4 << 10;
+    (cursor & !(ROOM - 1)).saturating_sub(ROOM).max(memory)
+}
+
+/// In place of the function that ends a context's page state
+/// ([`HeapEvents::context_close`], `compute_close`): it sets the cursor to
+/// 0, so the page's release, at the enqueue that follows, would not know how
+/// much of the page was taken: often a few KiB of 256. The cursor is noted
+/// for it; then the function.
+extern "system" fn closing<const ROW: usize>(cmdbuf: usize, keep: usize) -> u64 {
+    // SAFETY: the function as it was; the compute one takes no second
+    // argument.
+    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(ROW) };
+    let goes = ROW == COMPUTE_CLOSE || keep as u8 == 0;
+    if goes
+        && heapfeed::on()
+        && let Some((t, image)) = TABLE.get()
+    {
+        // SAFETY: the context's page state the title passed, alive for this
+        // call.
+        let state = unsafe { page_state(t, cmdbuf) };
+        if state.record != 0
+            && let Some(pool) = MARKS.pool(t, *image)
+            && let Some(filled) = pool.filled(state.memory)
+            && (state.memory..=state.memory + pool.page).contains(&state.cursor)
+            // All below the cursor is left, as the title counts it.
+            && state.cursor - state.memory == state.left
+        {
+            filled.store(filled_from(state.memory, state.cursor), Ordering::Release);
+        }
+    }
+    original(cmdbuf, keep)
+}
+
+/// One released page at `memory`, `page` bytes: what of it is still to be
+/// copied. Its mark and its context's close are forgotten.
+fn released_page(pool: Option<&Pool>, memory: usize, page: usize) -> Option<Piece> {
     if memory == 0 {
         seen(OUTSIDE, 1);
-        return;
+        return None;
     }
     let end = memory + page;
     let mark = match pool.and_then(|p| p.mark(memory)) {
@@ -477,9 +538,17 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
             end
         }
     };
-    if top > memory {
-        heapfeed::written(memory, top - memory, Event::TransientRelease);
-    }
+    let from = match pool.and_then(|p| p.filled(memory)).map_or(0, |f| f.swap(0, Ordering::AcqRel)) {
+        0 => memory,
+        from if (memory..=top).contains(&from) => from,
+        // A close comes below every mark of its lifetime.
+        _ => {
+            seen(STALE_MARK, 1);
+            memory
+        }
+    };
+    page_copies::unfilled(from - memory);
+    (top > from).then(|| Piece { at: from, len: top - from, event: Event::TransientRelease })
 }
 
 /// A context's page state as it stands.
@@ -551,7 +620,7 @@ unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<PageState>
         }
     };
     if top > state.cursor {
-        heapfeed::written(state.cursor, top - state.cursor, Event::TransientKick);
+        page_copies::finished(&[Piece { at: state.cursor, len: top - state.cursor, event: Event::TransientKick }]);
     }
     Some(state)
 }
@@ -635,11 +704,13 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
         return original(batch, b, c);
     }
     if let Some((t, image)) = TABLE.get() {
+        let since = larp_gpu::play_profile::start();
         // SAFETY: the context of the keep-enqueue this call is nested in,
         // on this thread.
         let held = KEEPING.take().map_or_else(Held::default, |keeping| unsafe { kept_at_enqueue(t, *image, keeping) });
         // SAFETY: the batch the title passed, alive for this call.
         unsafe { enqueue_pages(t, *image, batch, held) };
+        page_copies::ENQUEUES.add(since);
     }
     original(batch, b, c)
 }
@@ -653,8 +724,10 @@ extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64
         return original(queue, batch, c);
     }
     if let Some((t, image)) = TABLE.get() {
+        let since = larp_gpu::play_profile::start();
         // SAFETY: the batch the title passed, alive for this call.
         unsafe { release_freed(t, *image, batch) };
+        page_copies::ENQUEUES.add(since);
     }
     original(queue, batch, c)
 }
@@ -673,8 +746,8 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
         // SAFETY: the batch the title passed, alive for this call.
         unsafe {
             walk_freed(t, *image, batch, |pool, memory, _| {
-                if let Some(mark) = pool.and_then(|p| p.mark(memory)) {
-                    mark.store(0, Ordering::Release);
+                for note in pool.into_iter().flat_map(|p| [p.mark(memory), p.filled(memory)]).flatten() {
+                    note.store(0, Ordering::Release);
                 }
             })
         };
@@ -1568,6 +1641,80 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
         }
     }
+    // How much of its page a context took: without these a released page goes
+    // up whole.
+    let closes = [
+        ("the end of a graphics context's pages", &e.context_close, closing::<CONTEXT_CLOSE> as *const () as usize, CONTEXT_CLOSE),
+        ("the end of a compute context's pages", &e.compute_close, closing::<COMPUTE_CLOSE> as *const () as usize, COMPUTE_CLOSE),
+    ];
+    for (name, f, hook, row) in closes {
+        // SAFETY: as above.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (heap events)", f.rva),
+            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; its released pages are copied whole", f.rva),
+        }
+    }
+    page_copies::install();
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod released_page_tests {
+    use super::*;
+
+    const PAGE: usize = 256 << 10;
+    const BASE: usize = 0x4000_0000;
+
+    fn pool() -> Pool {
+        let [marks, filled] = [(); 2].map(|()| (0..4).map(|_| AtomicUsize::new(0)).collect());
+        Pool { base: BASE, page: PAGE, marks, filled }
+    }
+
+    fn sent(pool: &Pool, memory: usize) -> Option<(usize, usize)> {
+        released_page(Some(pool), memory, PAGE).map(|p| (p.at, p.at + p.len))
+    }
+
+    /// Every byte the context took goes up, with room below it, and the next
+    /// lifetime of the page starts with nothing noted.
+    #[test]
+    fn a_closed_page_goes_up_from_what_its_context_took() {
+        let (pool, memory) = (pool(), BASE + PAGE);
+        let end = memory + PAGE;
+        for taken in [0, 1, 24, 4095, 4096, 5000, 100_000, PAGE - 5000, PAGE - 1, PAGE] {
+            let cursor = end - taken;
+            pool.filled(memory).unwrap().store(filled_from(memory, cursor), Ordering::Release);
+            let (from, to) = sent(&pool, memory).unwrap();
+            assert_eq!(to, end);
+            assert!(from >= memory && from <= cursor.saturating_sub(4096).max(memory), "{taken}: {from:#x}");
+            assert!(cursor - from < 8192, "{taken}: {from:#x}");
+            assert_eq!(sent(&pool, memory), Some((memory, end)));
+        }
+    }
+
+    /// What a kick sent stays behind; a note above it is of another lifetime.
+    #[test]
+    fn a_kicked_page_goes_up_below_its_mark() {
+        let (pool, memory) = (pool(), BASE);
+        let mark = memory + 200_000;
+        let kicked = || pool.mark(memory).unwrap().store(mark, Ordering::Release);
+        kicked();
+        pool.filled(memory).unwrap().store(filled_from(memory, memory + 150_000), Ordering::Release);
+        let (from, to) = sent(&pool, memory).unwrap();
+        assert!(to == mark && from > memory && from + 4096 <= memory + 150_000);
+        kicked();
+        assert_eq!(sent(&pool, memory), Some((memory, mark)));
+        kicked();
+        pool.filled(memory).unwrap().store(mark + 4096, Ordering::Release);
+        assert_eq!(sent(&pool, memory), Some((memory, mark)));
+        assert_eq!(sent(&pool, memory), Some((memory, memory + PAGE)));
+    }
+
+    #[test]
+    fn a_page_outside_the_pool_goes_up_whole() {
+        let pool = pool();
+        assert!(pool.mark(BASE + 4 * PAGE).is_none() && pool.filled(BASE + 1).is_none() && pool.mark(BASE - PAGE).is_none());
+        assert_eq!(sent(&pool, BASE + 4 * PAGE), Some((BASE + 4 * PAGE, BASE + 5 * PAGE)));
+        assert_eq!(sent(&pool, 0), None);
+    }
 }

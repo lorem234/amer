@@ -1432,6 +1432,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
     shared_view_report();
+    crate::frame_threads::render_frame();
     original(token)
 }
 
@@ -1498,25 +1499,25 @@ const BLOCK_LOCKS: usize = 64;
 /// with one draw reading a view as null for a frame.
 const NESTED_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// The rewrites of blocks' tables and the waits for another thread's, for
-/// the play log.
-struct Spans {
+/// The time spent in one place over all threads, for the play log.
+pub(crate) struct Spans {
     count: std::sync::atomic::AtomicU64,
     ns: std::sync::atomic::AtomicU64,
     longest: std::sync::atomic::AtomicU64,
 }
 
+/// The rewrites of blocks' tables and the waits for another thread's.
 static TABLE_REWRITES: Spans = Spans::NEW;
 static TABLE_WAITS: Spans = Spans::NEW;
 
 impl Spans {
-    const NEW: Self = Spans {
+    pub(crate) const NEW: Self = Spans {
         count: std::sync::atomic::AtomicU64::new(0),
         ns: std::sync::atomic::AtomicU64::new(0),
         longest: std::sync::atomic::AtomicU64::new(0),
     };
 
-    fn add(&self, since: Option<std::time::Instant>) {
+    pub(crate) fn add(&self, since: Option<std::time::Instant>) {
         let Some(since) = since else { return };
         let ns = since.elapsed().as_nanos() as u64;
         self.count.fetch_add(1, Ordering::Relaxed);
@@ -1526,14 +1527,15 @@ impl Spans {
 
     /// The count, milliseconds a frame and longest in milliseconds since the
     /// last call.
-    fn take(&self, frames: u64) -> String {
+    pub(crate) fn take(&self, frames: u64) -> String {
         let [count, ns, longest] = [&self.count, &self.ns, &self.longest].map(|c| c.swap(0, Ordering::Relaxed));
         format!("{count}/{:.3}/{:.3}", ns as f64 / 1e6 / frames as f64, longest as f64 / 1e6)
     }
 }
 
 /// Once a frame, from the render thread: every so many frames, with the play
-/// profile on, what threads waited for others' writes of shared views. (Here
+/// profile on, what threads waited for others' writes of shared views, and
+/// what the copies of finished pages came to. (Here
 /// and not with the layer's own reports: more code in that crate moves its
 /// functions between code units, and the recorded profile no longer fits them.)
 fn shared_view_report() {
@@ -1549,6 +1551,7 @@ fn shared_view_report() {
         TABLE_WAITS.take(FRAMES),
         larp_gpu::play_profile::RECORD_SLEEPS.swap(0, Ordering::Relaxed),
     );
+    tracing::info!("finished pages over {FRAMES} frames (MB per frame): {}", crate::page_copies::report(FRAMES));
 }
 
 /// A block's lock, held by this thread until this is dropped.
@@ -1632,6 +1635,8 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if written() {
         return original(context, block);
     }
+    // A frame's first binds are the recording threads'.
+    crate::frame_threads::follow(crate::frame_threads::Thread::Recording);
     let outermost = GLOBAL_TABLE_HELD.get() == 0;
     let Some(held) = hold_block(&GLOBAL_TABLE_LOCKS, index) else {
         return original(context, block);

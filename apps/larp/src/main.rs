@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod frame_threads;
 mod header;
 mod heap_events;
 mod hooks;
@@ -17,6 +18,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod page_copies;
 mod pieces;
 mod run;
 mod shader;

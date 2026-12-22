@@ -916,6 +916,16 @@ pub struct HeapEvents {
     /// `submit_flag_at` is 1, closes its lists keeping the page and calls
     /// `enqueue_lists` on the same thread.
     pub end_phase_submit: Function,
+    /// `(cmdbuf, u8 keep) -> u64`: ends a graphics context's page state at
+    /// `cmdbuf`, and without `keep` lets its page go: the page, its cursor
+    /// and the bytes left are set to 0 there and the page's reference is
+    /// dropped. Between its entry and that, the only bytes it can take from
+    /// the page are the 24 of the CPU's note of a list's allocator (barriers
+    /// still held back open a list).
+    pub context_close: Function,
+    /// `(cmdbuf) -> u64`: the same of a compute context, which always lets
+    /// its page go.
+    pub compute_close: Function,
     /// The four writers of material constants in the matcb pool (R3), each
     /// `fn(material, ...)`, whose bytes are final at their return:
     /// `gbuf_material_cb_instances_create_q(material)` (every block and the
@@ -2001,6 +2011,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         kick_async: Function { rva: 0x9_4460, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
         // push rsi, rbx; sub rsp, 28h.
         end_phase_submit: Function { rva: 0x6_0780, entry: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        // push rsi, rbx; sub rsp, 28h.
+        context_close: Function { rva: 0x4DA_A110, entry: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        // push rsi; sub rsp, 30h.
+        compute_close: Function { rva: 0x4FB_3B70, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] },
         // push r15, r14, r13.
         material_create: Function { rva: 0x4F9_66A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
         // push r15, r14, r13.
