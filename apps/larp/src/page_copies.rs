@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, Once, PoisonError};
 
 use larp_hle::heapfeed::{self, Event};
+use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
 
 use crate::hooks::Spans;
 
@@ -184,7 +185,9 @@ fn helpers() -> bool {
         for i in 0..HELPERS {
             // A submission copies what no helper does, so none is needed.
             let started = std::thread::Builder::new().name(format!("larp-pages-{i}")).spawn(|| {
-                crate::frame_threads::raise_own();
+                // A frame waits for them: they run at the level of the title's jobs.
+                // SAFETY: a call on this thread's own pseudo-handle.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
                 COPIES.help(&copy)
             });
             if let Err(e) = started {

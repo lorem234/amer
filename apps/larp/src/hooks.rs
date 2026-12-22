@@ -1432,7 +1432,6 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
     shared_view_report();
-    crate::frame_threads::render_frame();
     original(token)
 }
 
@@ -1635,8 +1634,6 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if written() {
         return original(context, block);
     }
-    // A frame's first binds are the recording threads'.
-    crate::frame_threads::follow(crate::frame_threads::Thread::Recording);
     let outermost = GLOBAL_TABLE_HELD.get() == 0;
     let Some(held) = hold_block(&GLOBAL_TABLE_LOCKS, index) else {
         return original(context, block);

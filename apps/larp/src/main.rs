@@ -7,7 +7,6 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
-mod frame_threads;
 mod header;
 mod heap_events;
 mod hooks;
