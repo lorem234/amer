@@ -1342,9 +1342,17 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// A reader reads the stripe's word, the record, and the word again, and
 /// keeps what it read only if no write was under way and none finished
 /// meanwhile; else it reads again. The reader pays two loads and takes no
-/// lock; writers in a stripe count with no lock either, and the stripes
-/// are a line of memory each, so writers of slots apart do not share one
-/// (slots in a row lie in stripes in a row).
+/// lock; writers in a stripe count with no lock either, and stripes of
+/// slots in a row lie on lines of memory in a row, so writers of slots near
+/// each other do not share one.
+///
+/// A reader waits for a write of any slot of its stripe, and a writer that
+/// loses its processor half way holds its stripe for milliseconds. With one
+/// stripe a line (64 of them) a sampled run on a full 12-thread laptop had
+/// the translating threads asleep in [`read_record`] some 6 ms a frame,
+/// added up, for writes of other slots. Each line now carries
+/// [`STRIPES_A_LINE`]: as much memory, shared between processors as before,
+/// and a sixteenth of the slots to a stripe.
 ///
 /// The title's own stores into records are not counted: the pool's push
 /// of a freed slot (`crate::slotfree`) stores one word, the free list's
@@ -1355,16 +1363,20 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// processors with AVX the title needs carry out whole; against those
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
-struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
-static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
+struct Stripe([std::sync::atomic::AtomicU64; STRIPES_A_LINE]);
+const STRIPE_LINES: usize = 64;
+const STRIPES_A_LINE: usize = 16;
+static STRIPE: [Stripe; STRIPE_LINES] =
+    [const { Stripe([const { std::sync::atomic::AtomicU64::new(0) }; STRIPES_A_LINE]) }; STRIPE_LINES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+/// The stripe of the record at `handle`: by its 32-byte slot, the line
+/// first and then the place on it.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    let slot = (handle >> 5) as usize;
+    &STRIPE[slot % STRIPE_LINES].0[slot / STRIPE_LINES % STRIPES_A_LINE]
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1404,9 +1416,9 @@ const READ_SPINS: u32 = 2048;
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
-    use read_tests::{read_words, sleep, spin_loop};
+    use read_tests::{read_words, spin_loop};
     #[cfg(not(test))]
-    use std::{hint::spin_loop, thread::sleep};
+    use std::hint::spin_loop;
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = READ_SPINS;
@@ -1436,9 +1448,23 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             spins_left -= 1;
             spin_loop();
         } else {
-            sleep(std::time::Duration::from_millis(1));
+            sleep_for_writer();
         }
     }
+}
+
+/// [`read_record`]'s sleep, counted. A function of its own: the reader is
+/// inlined into the hot binds, whose recorded profile fits their shape.
+#[cold]
+#[inline(never)]
+fn sleep_for_writer() {
+    #[cfg(test)]
+    use read_tests::sleep;
+    #[cfg(not(test))]
+    use std::thread::sleep;
+    let asleep = crate::play_profile::start();
+    sleep(std::time::Duration::from_millis(1));
+    crate::play_profile::RECORD_SLEEP.finish(asleep);
 }
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the

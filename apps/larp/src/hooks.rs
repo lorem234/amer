@@ -1470,27 +1470,92 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 
 /// The two functions that bind a global block's shared table, as they
 /// were; where the title's byte per block is and how many blocks there are;
-/// the lock one thread holds while a block's table is rewritten; first
-/// binds that took the lock, and those of them that found another thread
-/// holding it.
+/// the lock per block one thread holds while the block's table is
+/// rewritten; first binds that took their block's lock, and those of them
+/// that found another thread holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TABLE_LOCKS: [BlockLock; BLOCK_LOCKS] = [const { BlockLock(std::sync::Mutex::new(())) }; BLOCK_LOCKS];
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The block locks this thread holds, a bit each: more than one where a
+    /// block's setter binds another block.
+    static GLOBAL_TABLE_HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A block's lock, on a cache line of its own.
+#[repr(align(64))]
+struct BlockLock(std::sync::Mutex<()>);
+
+/// Locks for blocks: the title has 62 (more would share).
+const BLOCK_LOCKS: usize = 64;
+
+/// The longest a bind inside another block's rewrite waits for its block.
+/// The thread then holds a block that others wait for, and whatever locks of
+/// the title's the setter took; a thread it waits for could be waiting for
+/// one of those. Past this it goes on as the title does by itself, at worst
+/// with one draw reading a view as null for a frame.
+const NESTED_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// A block's lock, held by this thread until this is dropped.
+struct BlockHeld {
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
+    bit: u64,
+    waited: bool,
+}
+
+impl Drop for BlockHeld {
+    fn drop(&mut self) {
+        GLOBAL_TABLE_HELD.set(GLOBAL_TABLE_HELD.get() & !self.bit);
+    }
+}
+
+/// Block `index`'s lock of `locks` for this thread; none where it has it
+/// already. A thread that holds another block's waits [`NESTED_WAIT`] at most.
+fn hold_block(locks: &'static [BlockLock; BLOCK_LOCKS], index: usize) -> Option<BlockHeld> {
+    use std::sync::TryLockError;
+    let (lock, bit) = (&locks[index % BLOCK_LOCKS].0, 1u64 << (index % BLOCK_LOCKS));
+    let held = GLOBAL_TABLE_HELD.get();
+    if held & bit != 0 {
+        return None;
+    }
+    let attempt = || match lock.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    };
+    let mut guard = attempt();
+    let waited = guard.is_none();
+    if waited {
+        let wait = larp_gpu::play_profile::start();
+        if held == 0 {
+            guard = Some(lock.lock().unwrap_or_else(|e| e.into_inner()));
+        } else {
+            let until = std::time::Instant::now() + NESTED_WAIT;
+            while guard.is_none() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_micros(100));
+                guard = attempt();
+            }
+        }
+        larp_gpu::play_profile::TABLE_WAIT.finish(wait);
+    }
+    GLOBAL_TABLE_HELD.set(held | bit);
+    Some(BlockHeld { _lock: guard, bit, waited })
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
-/// one thread at a time in it while the block's byte says its table is not
-/// written this frame. The first thread rewrites the table and sets the
-/// byte; the others wait, find the byte set and bind the address alone, so
+/// one thread at a time in it per block while the block's byte says its
+/// table is not written this frame. The first thread rewrites the table and
+/// sets the byte; the others wait, find the byte set and bind the address alone, so
 /// no thread rewrites a table that another already records draws from
 /// (`larp_game::hooks::GlobalTables`). A bind that finds the byte set
 /// takes no lock: the byte is set after the last entry is written.
+///
+/// Different blocks are rewritten at once, as the title does by itself: the
+/// function works on the thread's own binding block and the block's own
+/// table. With one lock for all of them a sampled run had a thread or more
+/// waiting there a quarter of the time.
 ///
 /// The title takes no lock here: two threads that find the byte clear both
 /// rewrite the table, and a rewrite first writes the entry of the render
@@ -1504,38 +1569,123 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let written = || {
+        index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+            // SAFETY: the title's array of a byte per block, in its image.
+            && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1
+                != 0
+    };
+    if written() {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-            if waited.is_power_of_two() {
-                tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
-                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                );
-            }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-        }
+    let outermost = GLOBAL_TABLE_HELD.get() == 0;
+    let Some(held) = hold_block(&GLOBAL_TABLE_LOCKS, index) else {
+        return original(context, block);
     };
-    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    let first = GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if held.waited {
+        let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+        if waited.is_power_of_two() {
+            tracing::debug!(
+                "global tables: a frame's first bind found another thread in its block {waited} times so far, of \
+                 {first} first binds"
+            );
+        }
+        if held._lock.is_none() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    index,
+                    "global tables: a bind inside another block's rewrite waited {NESTED_WAIT:?} for its block and went on without"
+                );
+            });
+        }
+        // Another thread wrote it meanwhile: those that waited bind it at
+        // once, not one after the other under the lock.
+        if written() {
+            drop(held);
+            return original(context, block);
+        }
+    }
     // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
-    // are kept from the draws being translated until it ends. Under the lock
-    // above: one rewrite at a time takes the tables' locks.
-    let drained = larp_hle::thin_drain();
-    GLOBAL_TABLE_INSIDE.set(true);
+    // are kept from the draws being translated until it ends, those of the
+    // blocks its setter binds with them. Under the lock above: one thread
+    // at a time writes a block's table.
+    let drained = if outermost { larp_hle::thin_drain() } else { None };
+    let rewrite = outermost.then(larp_gpu::play_profile::start).flatten();
     let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
+    larp_gpu::play_profile::TABLE_REWRITE.finish(rewrite);
     drop(drained);
     drop(held);
     result
+}
+
+#[cfg(test)]
+mod global_table_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    fn locks() -> &'static [BlockLock; BLOCK_LOCKS] {
+        Box::leak(Box::new([const { BlockLock(std::sync::Mutex::new(())) }; BLOCK_LOCKS]))
+    }
+
+    /// Two threads rewrite two blocks at once; a third thread waits for the
+    /// block it wants until that block's thread is done, and only for it.
+    #[test]
+    fn different_blocks_at_once_and_the_same_block_one_at_a_time() {
+        let locks = locks();
+        let first = hold_block(locks, 2).unwrap();
+        assert!(!first.waited);
+        std::thread::spawn(|| assert!(!hold_block(locks, 9).unwrap().waited)).join().unwrap();
+        let (tell, told) = channel();
+        let other = std::thread::spawn(move || {
+            let held = hold_block(locks, 2).unwrap();
+            tell.send(held.waited && held._lock.is_some()).unwrap();
+        });
+        assert!(told.recv_timeout(Duration::from_millis(60)).is_err(), "two threads in one block");
+        drop(first);
+        assert!(told.recv_timeout(Duration::from_secs(10)).unwrap());
+        other.join().unwrap();
+    }
+
+    /// A setter that binds another block, and one bound twice.
+    #[test]
+    fn nested_blocks_are_held_and_given_back_one_by_one() {
+        let locks = locks();
+        let outer = hold_block(locks, 1).unwrap();
+        assert!(hold_block(locks, 1).is_none());
+        let inner = hold_block(locks, 3).unwrap();
+        assert_eq!(GLOBAL_TABLE_HELD.get(), 0b1010);
+        drop(inner);
+        assert_eq!(GLOBAL_TABLE_HELD.get(), 0b10);
+        std::thread::spawn(|| assert!(!hold_block(locks, 3).unwrap().waited)).join().unwrap();
+        drop(outer);
+        assert_eq!(GLOBAL_TABLE_HELD.get(), 0);
+        assert!(!hold_block(locks, 1).unwrap().waited);
+    }
+
+    /// Two threads that each hold a block and want the other's both go on.
+    #[test]
+    fn nested_binds_never_wait_for_each_other_for_good() {
+        let locks = locks();
+        let both = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let start = Instant::now();
+        let threads = [(4, 5), (5, 4)].map(|(mine, others)| {
+            let both = both.clone();
+            std::thread::spawn(move || {
+                let _outer = hold_block(locks, mine).unwrap();
+                both.wait();
+                let inner = hold_block(locks, others).unwrap();
+                both.wait();
+                assert!(inner.waited);
+                inner._lock.is_none()
+            })
+        });
+        let gave_up = threads.map(|t| t.join().unwrap());
+        assert_eq!(gave_up, [true; 2]);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {

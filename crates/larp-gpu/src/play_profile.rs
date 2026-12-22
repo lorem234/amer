@@ -67,6 +67,13 @@ impl Timing {
     }
 }
 
+/// Sleeps of a view record's readers for a write under way
+/// (`crate::descriptor` `read_record`), the rewrites of the title's shared
+/// tables, and the waits for another thread's (the front end's
+/// `global_table_bound`).
+pub(crate) static RECORD_SLEEP: Timing = Timing::NEW;
+pub static TABLE_REWRITE: Timing = Timing::NEW;
+pub static TABLE_WAIT: Timing = Timing::NEW;
 pub(crate) static CONSTANT_COPIES_SAVED: AtomicU64 = AtomicU64::new(0);
 pub static QUEUE_FULL: Timing = Timing::NEW;
 pub static QUEUED: Timing = Timing::NEW;

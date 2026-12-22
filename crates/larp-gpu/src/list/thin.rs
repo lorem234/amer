@@ -112,6 +112,14 @@ pub(crate) fn translation_report(frames: f64) {
             external.count, external.ms / frames, external.max_ms,
             SUBMIT_TIMEOUTS.swap(0, Relaxed),
         );
+        let [records, rewrites, tables] =
+            [&play_profile::RECORD_SLEEP, &play_profile::TABLE_REWRITE, &play_profile::TABLE_WAIT].map(Timing::take);
+        tracing::info!(
+            "shared view waits (count/ms_per_frame/max_ms): record_sleep={}/{:.3}/{:.3} table_rewrite={}/{:.3}/{:.3} table_wait={}/{:.3}/{:.3}",
+            records.count, records.ms / frames, records.max_ms,
+            rewrites.count, rewrites.ms / frames, rewrites.max_ms,
+            tables.count, tables.ms / frames, tables.max_ms,
+        );
     }
 }
 
@@ -1163,8 +1171,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
 /// Before the title rewrites a global block's table (once a frame): while the
 /// returned guard lives, each persistent table this thread writes is kept from
 /// the draws being translated, from its first write on ([`table_writing`]).
-/// The caller lets one rewrite run at a time (the front end's lock): a rewrite
-/// takes tables' locks in the order it writes them. (Waiting first for
+/// The caller lets one thread at a time rewrite a block (the front end's locks,
+/// one per block), so rewrites under way at once write different tables; one
+/// that also writes a block its own setter binds takes that block's table after
+/// it, and no block's setter binds back to the first. (Waiting first for
 /// everything handed over to be translated cost the title's threads ~119 ms a
 /// frame at a heavy spot.)
 pub(crate) fn drain() -> Option<Rewriting> {

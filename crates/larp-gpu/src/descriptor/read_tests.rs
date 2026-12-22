@@ -44,6 +44,24 @@ pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     words
 }
 
+/// A write under way holds up readers of its own slot and of few others:
+/// none of the next 1,023 slots, and slots in a row are on lines of their own.
+#[test]
+fn a_write_holds_up_only_its_own_stripe() {
+    let slots = (super::STRIPE_LINES * super::STRIPES_A_LINE) as u64;
+    assert_eq!(size_of_val(&super::STRIPE), 8 << 10);
+    let base = 0x7_0000_0000_u64;
+    let at = |slot: u64| std::ptr::from_ref(super::stripe(base + 32 * slot)) as usize;
+    let places: std::collections::HashSet<_> = (0..slots).map(at).collect();
+    assert_eq!(places.len() as u64, slots);
+    assert_eq!(at(0), at(slots));
+    // Any byte of a slot is in the slot's stripe.
+    assert_eq!(at(5), std::ptr::from_ref(super::stripe(base + 32 * 5 + 16)) as usize);
+    for slot in 0..slots {
+        assert_ne!(at(slot) / 128, at(slot + 1) / 128, "slots {slot} and the next share a line");
+    }
+}
+
 #[test]
 fn contended_reader_retries_until_the_record_is_published() {
     #[repr(align(32))]
