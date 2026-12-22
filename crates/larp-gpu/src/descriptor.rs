@@ -1416,9 +1416,9 @@ const READ_SPINS: u32 = 2048;
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
-    use read_tests::{read_words, spin_loop};
+    use read_tests::{read_words, sleep, spin_loop};
     #[cfg(not(test))]
-    use std::hint::spin_loop;
+    use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = READ_SPINS;
@@ -1448,23 +1448,12 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             spins_left -= 1;
             spin_loop();
         } else {
-            sleep_for_writer();
+            // Counted with no branch and no call: the reader is inlined into
+            // the hot binds, whose recorded profile fits their shape.
+            crate::play_profile::RECORD_SLEEPS.fetch_add(1, Ordering::Relaxed);
+            sleep(std::time::Duration::from_millis(1));
         }
     }
-}
-
-/// [`read_record`]'s sleep, counted. A function of its own: the reader is
-/// inlined into the hot binds, whose recorded profile fits their shape.
-#[cold]
-#[inline(never)]
-fn sleep_for_writer() {
-    #[cfg(test)]
-    use read_tests::sleep;
-    #[cfg(not(test))]
-    use std::thread::sleep;
-    let asleep = crate::play_profile::start();
-    sleep(std::time::Duration::from_millis(1));
-    crate::play_profile::RECORD_SLEEP.finish(asleep);
 }
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the

@@ -112,14 +112,6 @@ pub(crate) fn translation_report(frames: f64) {
             external.count, external.ms / frames, external.max_ms,
             SUBMIT_TIMEOUTS.swap(0, Relaxed),
         );
-        let [records, rewrites, tables] =
-            [&play_profile::RECORD_SLEEP, &play_profile::TABLE_REWRITE, &play_profile::TABLE_WAIT].map(Timing::take);
-        tracing::info!(
-            "shared view waits (count/ms_per_frame/max_ms): record_sleep={}/{:.3}/{:.3} table_rewrite={}/{:.3}/{:.3} table_wait={}/{:.3}/{:.3}",
-            records.count, records.ms / frames, records.max_ms,
-            rewrites.count, rewrites.ms / frames, rewrites.max_ms,
-            tables.count, tables.ms / frames, tables.max_ms,
-        );
     }
 }
 

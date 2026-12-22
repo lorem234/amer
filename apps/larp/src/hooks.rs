@@ -1431,6 +1431,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
+    shared_view_report();
     original(token)
 }
 
@@ -1497,6 +1498,59 @@ const BLOCK_LOCKS: usize = 64;
 /// with one draw reading a view as null for a frame.
 const NESTED_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// The rewrites of blocks' tables and the waits for another thread's, for
+/// the play log.
+struct Spans {
+    count: std::sync::atomic::AtomicU64,
+    ns: std::sync::atomic::AtomicU64,
+    longest: std::sync::atomic::AtomicU64,
+}
+
+static TABLE_REWRITES: Spans = Spans::NEW;
+static TABLE_WAITS: Spans = Spans::NEW;
+
+impl Spans {
+    const NEW: Self = Spans {
+        count: std::sync::atomic::AtomicU64::new(0),
+        ns: std::sync::atomic::AtomicU64::new(0),
+        longest: std::sync::atomic::AtomicU64::new(0),
+    };
+
+    fn add(&self, since: Option<std::time::Instant>) {
+        let Some(since) = since else { return };
+        let ns = since.elapsed().as_nanos() as u64;
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.ns.fetch_add(ns, Ordering::Relaxed);
+        self.longest.fetch_max(ns, Ordering::Relaxed);
+    }
+
+    /// The count, milliseconds a frame and longest in milliseconds since the
+    /// last call.
+    fn take(&self, frames: u64) -> String {
+        let [count, ns, longest] = [&self.count, &self.ns, &self.longest].map(|c| c.swap(0, Ordering::Relaxed));
+        format!("{count}/{:.3}/{:.3}", ns as f64 / 1e6 / frames as f64, longest as f64 / 1e6)
+    }
+}
+
+/// Once a frame, from the render thread: every so many frames, with the play
+/// profile on, what threads waited for others' writes of shared views. (Here
+/// and not with the layer's own reports: more code in that crate moves its
+/// functions between code units, and the recorded profile no longer fits them.)
+fn shared_view_report() {
+    const FRAMES: u64 = 128;
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !larp_gpu::play_profile::enabled() || !(SEEN.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(FRAMES) {
+        return;
+    }
+    tracing::info!(
+        "shared view waits over {FRAMES} frames (count/ms_per_frame/max_ms): table_rewrite={} table_wait={}; \
+         record_sleeps={}",
+        TABLE_REWRITES.take(FRAMES),
+        TABLE_WAITS.take(FRAMES),
+        larp_gpu::play_profile::RECORD_SLEEPS.swap(0, Ordering::Relaxed),
+    );
+}
+
 /// A block's lock, held by this thread until this is dropped.
 struct BlockHeld {
     _lock: Option<std::sync::MutexGuard<'static, ()>>,
@@ -1537,7 +1591,7 @@ fn hold_block(locks: &'static [BlockLock; BLOCK_LOCKS], index: usize) -> Option<
                 guard = attempt();
             }
         }
-        larp_gpu::play_profile::TABLE_WAIT.finish(wait);
+        TABLE_WAITS.add(wait);
     }
     GLOBAL_TABLE_HELD.set(held | bit);
     Some(BlockHeld { _lock: guard, bit, waited })
@@ -1614,7 +1668,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let drained = if outermost { larp_hle::thin_drain() } else { None };
     let rewrite = outermost.then(larp_gpu::play_profile::start).flatten();
     let result = original(context, block);
-    larp_gpu::play_profile::TABLE_REWRITE.finish(rewrite);
+    TABLE_REWRITES.add(rewrite);
     drop(drained);
     drop(held);
     result
@@ -1663,6 +1717,20 @@ mod global_table_tests {
         drop(outer);
         assert_eq!(GLOBAL_TABLE_HELD.get(), 0);
         assert!(!hold_block(locks, 1).unwrap().waited);
+    }
+
+    #[test]
+    fn spans_report_per_frame_and_start_again() {
+        let spans = Spans::NEW;
+        spans.add(None);
+        assert_eq!(spans.take(4), "0/0.000/0.000");
+        for ms in [2u64, 6] {
+            spans.count.fetch_add(1, Ordering::Relaxed);
+            spans.ns.fetch_add(ms * 1_000_000, Ordering::Relaxed);
+            spans.longest.fetch_max(ms * 1_000_000, Ordering::Relaxed);
+        }
+        assert_eq!(spans.take(4), "2/2.000/6.000");
+        assert_eq!(spans.take(4), "0/0.000/0.000");
     }
 
     /// Two threads that each hold a block and want the other's both go on.
