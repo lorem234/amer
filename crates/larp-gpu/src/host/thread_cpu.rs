@@ -7,7 +7,8 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessorNumber, GetCurrentThread, GetProcessIdOfThread, GetThreadTimes,
-    OpenThread, SetThreadIdealProcessor, THREAD_QUERY_LIMITED_INFORMATION,
+    OpenThread, SetThreadIdealProcessor, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    THREAD_QUERY_LIMITED_INFORMATION,
 };
 
 pub(crate) struct Role(AtomicU32);
@@ -70,7 +71,34 @@ pub fn suggest_translation_cores(cores: Vec<(u8, u64)>, allowed: u64) {
     }
 }
 
+/// `LARP_LIST_PRIORITY=normal` leaves the translation workers at the normal
+/// priority. Anything else raises them.
+fn raises_workers(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| v.trim().eq_ignore_ascii_case("normal"))
+}
+
+/// The title's job threads run two steps above normal and fill a 6C/12T host
+/// in bursts. Workers at the normal priority queued behind them for about
+/// half their working time while the title's submission waited for the lists.
+/// Level with those threads, that wait fell from 15.4 to 3.0 ms a frame and
+/// the 95th percentile between presents from about 72 to 58 ms (115 windows,
+/// priorities alternated every 30 s in one session). Median FPS did not rise.
+/// Audio threads stay level or above.
+fn raise_worker(index: usize) {
+    let value = std::env::var("LARP_LIST_PRIORITY").ok();
+    if !raises_workers(value.as_deref()) {
+        return;
+    }
+    // SAFETY: the pseudo-handle refers to this worker.
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } == 0 {
+        tracing::warn!(index, "translation worker priority declined");
+    } else if index == 0 {
+        tracing::info!("translation workers: raised to the title's job priority (LARP_LIST_PRIORITY=normal: not)");
+    }
+}
+
 pub(crate) fn worker_started(index: usize) {
+    raise_worker(index);
     if let Some(worker) = WORKERS.get(index) {
         worker.note();
     }
@@ -278,6 +306,29 @@ mod tests {
         assert!(core_plan(cores, 255).is_none());
         assert!(core_plan(vec![], 0).is_none());
         assert!(core_plan(vec![(0, 1), (1, 3)], 3).is_none());
+    }
+
+    #[test]
+    fn loren_workers_are_raised_unless_set_to_normal() {
+        assert!(raises_workers(None));
+        assert!(raises_workers(Some("")));
+        assert!(raises_workers(Some("raised")));
+        assert!(!raises_workers(Some(" Normal ")));
+    }
+
+    #[test]
+    fn loren_raising_a_worker_changes_only_its_own_thread() {
+        use windows_sys::Win32::System::Threading::GetThreadPriority;
+        // SAFETY: the pseudo-handle refers to the calling thread.
+        let own = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let before = own();
+        let worker = std::thread::spawn(move || {
+            raise_worker(1);
+            own()
+        });
+        let raised = raises_workers(std::env::var("LARP_LIST_PRIORITY").ok().as_deref());
+        assert_eq!(worker.join().unwrap(), if raised { THREAD_PRIORITY_HIGHEST } else { 0 });
+        assert_eq!(own(), before);
     }
 
     #[test]

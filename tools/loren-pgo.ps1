@@ -9,13 +9,70 @@ Use that runtime only in a separate test installation with the normal launcher.
 Play a representative route and quit normally. Use merges the local counters
 and builds the optimized runtime. Neither mode edits an installation, runs
 the game, prepares shaders or uploads profiles. Keep the checkout in place.
+
+Use -Recording builds this revision with an earlier revision's game.profdata.
+The compiler finds a private function by its codegen unit as well as its name,
+and units are renumbered as code changes, so an old recording silently stops
+matching. A first build lists what it could not find; those functions are
+relabelled where name and control flow hash still agree, then it builds again.
+Functions that really changed stay without counters until the next training.
 .EXAMPLE
 pwsh -File tools/loren-pgo.ps1 Generate
 .EXAMPLE
 pwsh -File tools/loren-pgo.ps1 Use
+.EXAMPLE
+pwsh -File tools/loren-pgo.ps1 Use -Recording target/loren-pgo/<revision>/game.profdata
 #>
 [CmdletBinding()]
-param([Parameter(Mandatory)][ValidateSet('Generate', 'Use')][string]$Mode, [string]$Installation)
+param([Parameter(Mandatory)][ValidateSet('Generate', 'Use')][string]$Mode, [string]$Installation, [string]$Recording)
+
+# Adds the labels in $Wanted ("label<tab>hash") to a text profile. Returns how many were found.
+function Add-CarriedLabels([string]$Text, [Collections.Generic.HashSet[string]]$Wanted, [string]$Destination) {
+    $byName = @{}
+    foreach ($entry in $Wanted) {
+        $label, $hash = $entry -split "`t"
+        $key = ($label -replace '^[^;]*;', '') + "`t" + $hash
+        if (!$byName.ContainsKey($key)) { $byName[$key] = [Collections.Generic.List[string]]::new() }
+        $byName[$key].Add($label)
+    }
+    $best = @{}
+    $writer = [IO.StreamWriter]::new($Destination)
+    $writer.NewLine = "`n"
+    try {
+        $record = [Collections.Generic.List[string]]::new()
+        # Several units can hold copies of one function. Keep the busiest.
+        $consider = {
+            if ($record.Count -gt 5 -and $record[1] -eq '# Func Hash:') {
+                $key = ($record[0] -replace '^[^;]*;', '') + "`t" + $record[2]
+                if ($byName.ContainsKey($key)) {
+                    $sum = [decimal]0
+                    for ($i = 6; $i -lt 6 + [int]$record[4]; $i++) { $sum += [decimal]$record[$i] }
+                    if (!$best.ContainsKey($key) -or $sum -gt $best[$key].Sum) {
+                        $best[$key] = @{ Sum = $sum; Lines = $record.GetRange(1, $record.Count - 1) }
+                    }
+                }
+            }
+            $record.Clear()
+        }
+        foreach ($line in [IO.File]::ReadLines($Text)) {
+            $writer.WriteLine($line)
+            if ($line -eq '') { . $consider }
+            elseif ($record.Count -or !($line.StartsWith('#') -or $line.StartsWith(':'))) { $record.Add($line) }
+        }
+        $writer.WriteLine()
+        . $consider
+        $found = 0
+        foreach ($key in $best.Keys) {
+            foreach ($label in $byName[$key]) {
+                $writer.WriteLine($label)
+                foreach ($line in $best[$key].Lines) { $writer.WriteLine($line) }
+                $writer.WriteLine()
+                $found++
+            }
+        }
+    } finally { $writer.Dispose() }
+    $found
+}
 
 $ErrorActionPreference = 'Stop'
 $saved = @{}
@@ -38,7 +95,11 @@ try {
     }
     $data = Join-Path $root 'game.profdata'
     $out = Join-Path $root $Mode
-    if ($Mode -eq 'Use' -and !(Get-ChildItem -LiteralPath $raw -Filter '*.profraw' -File -ErrorAction SilentlyContinue |
+    if ($Recording) {
+        if ($Mode -ne 'Use' -or $Installation) { throw 'Recording is only for Use, without Installation' }
+        $Recording = (Resolve-Path -LiteralPath $Recording).Path
+    }
+    if ($Mode -eq 'Use' -and !$Recording -and !(Get-ChildItem -LiteralPath $raw -Filter '*.profraw' -File -ErrorAction SilentlyContinue |
         Where-Object Length -gt 0)) {
         throw 'No gameplay profile for this revision. Complete an instrumented session first.'
     }
@@ -58,7 +119,29 @@ try {
         $flags += @('--cfg', 'larp_pgo_collect', "-Cprofile-generate=$raw")
     } else {
         New-Item -ItemType Directory -Force -Path $root | Out-Null
-        & $merge merge --failure-mode=any -o $data $raw
+        if ($Recording) {
+            $data = Join-Path $root 'carried.profdata'
+            $env:CARGO_ENCODED_RUSTFLAGS = ($flags + "-Cprofile-use=$Recording" + '-Cllvm-args=-pgo-warn-missing-function') -join [char]31
+            $log = Join-Path $root 'carry.log'
+            cargo build --locked --release --target $target --target-dir "$out/carry" --bin larp *> $log
+            if ($LASTEXITCODE) { throw "Loren compilation failed, see $log" }
+            $wanted = [Collections.Generic.HashSet[string]]::new()
+            foreach ($m in Select-String -LiteralPath $log -Pattern '(\S+): no profile data available for function (\S+) Hash = (\d+)') {
+                $unit, $name, $hash = $m.Matches[0].Groups[1..3].Value
+                # Private functions are found as "unit;name", the others by name.
+                # The message does not say which, and an unused label is ignored.
+                [void]$wanted.Add("$unit;$name`t$hash")
+                [void]$wanted.Add("$name`t$hash")
+            }
+            $text = Join-Path $root 'recording.txt'
+            & $merge merge -text -o $text $Recording
+            if ($LASTEXITCODE) { throw 'Recording could not be read' }
+            $carried = Add-CarriedLabels $text $wanted (Join-Path $root 'carried.txt')
+            Write-Host "Labels without counters: $($wanted.Count), carried over: $carried"
+            & $merge merge --failure-mode=any -o $data (Join-Path $root 'carried.txt')
+        } else {
+            & $merge merge --failure-mode=any -o $data $raw
+        }
         if ($LASTEXITCODE) { throw 'Profile merge failed' }
         $flags += "-Cprofile-use=$data"
     }
