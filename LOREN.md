@@ -34,6 +34,8 @@ Press **F10** even in Xbox mode, or hold **View + Menu** on the controller. Use 
 
 **Settings → Display & Upscaling → Recording Threads** chooses how many of the game's threads record graphics commands from the next normal Play launch in Standard mode. **8** is the default and matches earlier builds. **5** is the game's own count, sets `LARP_SUBRENDER_WORKERS=5` and leaves the game's async compute on, which the eight-thread patch turns off. The effect on FPS is unmeasured. Compare the same route with each value and return to 8 if 5 is slower or shows glitches. With 8, `logs\play.log` contains `recording threads: 8` and `async compute off`. With 5 that line is absent. Use the launcher and runtime from the same build so that changing the value keeps the pipeline index.
 
+**Settings → Display & Upscaling → Detailed GPU Timing** is for measuring only and is off by default. When on, normal Play in Standard mode sets `LARP_CARD_TIMES=1`. The log then lists the heaviest GPU passes per frame about every five seconds instead of the sparse samples. The timing itself lowers FPS, so do not compare FPS from such a run, and turn it off afterwards. Changing it keeps the pipeline index.
+
 ## Controller input
 
 Select **Button Prompts → Xbox** in **AmerLoren.exe** for controller-only play. Loren ignores keyboard and mouse gameplay input from startup, including when the pad is idle or disconnected. The Windows pointer stays hidden over the active game area, including the map. Windows shortcuts still work. Select **Auto** and relaunch for mixed input. Both direct shortcuts read the saved launcher choice and default to Xbox if it is missing.

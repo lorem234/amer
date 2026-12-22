@@ -552,6 +552,8 @@ namespace AmerLauncher
         public bool StrictTiledAlias = false;
         // 8: the runtime's own default. 5: the title's own count.
         public string RecordingThreads = "8";
+        // Measuring only: the runtime times every pass, which costs FPS.
+        public bool GpuTiming = false;
         public bool DualSense = false;
         public bool Trainer = false;
 
@@ -654,6 +656,7 @@ namespace AmerLauncher
                         case "hdr_output": c.HdrOutput = b; break;
                         case "strict_tiled_alias": c.StrictTiledAlias = b; break;
                         case "recording_threads": c.RecordingThreads = v == "5" ? "5" : "8"; break;
+                        case "gpu_timing": c.GpuTiming = b; break;
                         case "dualsense": c.DualSense = b; break;
                         case "trainer": c.Trainer = b; break;
                     }
@@ -706,6 +709,7 @@ namespace AmerLauncher
             sb.AppendLine("hdr_output = " + (HdrOutput ? "1" : "0"));
             sb.AppendLine("strict_tiled_alias = " + (StrictTiledAlias ? "1" : "0"));
             sb.AppendLine("recording_threads = " + RecordingThreads);
+            sb.AppendLine("gpu_timing = " + (GpuTiming ? "1" : "0"));
             sb.AppendLine("dualsense = " + (DualSense ? "1" : "0"));
             sb.AppendLine("trainer = " + (Trainer ? "1" : "0"));
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
@@ -1571,7 +1575,7 @@ namespace AmerLauncher
         private readonly Dictionary<string, AccentButton> _advCatButtons = new Dictionary<string, AccentButton>();
         private SegmentedControl _segConsole, _segDisplayMode, _segForceAf, _segAfterLaunch, _segRecordingThreads;
         private ModernDropdown _ddStreamBudget;
-        private ToggleSwitch _tgOpt6Gb, _tgOpt8Gb, _tgRt, _tgSkipIntro, _tgHdr, _tgForce60, _tgNoTearing, _tgTrainer, _tgStrictAlias;
+        private ToggleSwitch _tgOpt6Gb, _tgOpt8Gb, _tgRt, _tgSkipIntro, _tgHdr, _tgForce60, _tgNoTearing, _tgTrainer, _tgStrictAlias, _tgGpuTiming;
         private Label _lblGameDirVal, _lblNvHeapVal, _lblPagefileVal, _lblDiskVal, _lblAdvUpdateVal;
         private AccentButton _btnNvHeap, _btnPagefile, _btnAdvCheckUpdate;
 
@@ -2129,6 +2133,7 @@ namespace AmerLauncher
             _tgTrainer = new ToggleSwitch(_dpi);
             _tgStrictAlias = new ToggleSwitch(_dpi);
             _segRecordingThreads = new SegmentedControl(new[] { "8", "5" }, _dpi);
+            _tgGpuTiming = new ToggleSwitch(_dpi);
 
             AddRow(flp, "GPU Mode", "Auto picks Standard (RTX/RX 6000+), No-RT (GTX 16xx), or Legacy (GTX 10xx + meshemu).", _ddGpuMode);
             AddRow(flp, "Ray Tracing", "ON: full DXR 1.1 ray tracing (larp-loren.exe). OFF: No-RT mode via larp-loren-legacy.exe (higher FPS, lighter lighting/reflection fidelity).", _tgRt);
@@ -2156,6 +2161,7 @@ namespace AmerLauncher
             AddRow(flp, "Stream Budget (MB)", "Streaming memory limit (Auto adapts dynamically).", _ddStreamBudget);
             AddRow(flp, "Water Halo Alias Fix", "Strict tiled memory aliasing for beach/water artifacts (uses more VRAM).", _tgStrictAlias);
             AddRow(flp, "Recording Threads", "8 = default, async compute off. 5 = game's own count, async on. Next Play.", _segRecordingThreads);
+            AddRow(flp, "Detailed GPU Timing", "For measuring only: lowers FPS. Logs GPU time per pass from the next Play.", _tgGpuTiming);
 
             EventHandler sync = (s, e) =>
             {
@@ -2180,6 +2186,7 @@ namespace AmerLauncher
                 _cfg.Trainer = _tgTrainer.Checked;
                 _cfg.StrictTiledAlias = _tgStrictAlias.Checked;
                 _cfg.RecordingThreads = _segRecordingThreads.SelectedValue;
+                _cfg.GpuTiming = _tgGpuTiming.Checked;
                 _cfg.Reflex = _segReflex.SelectedValue;
                 _cfg.Sharpening = _ddSharpening.SelectedValue;
 
@@ -2220,6 +2227,7 @@ namespace AmerLauncher
             _tgTrainer.CheckedChanged += sync;
             _tgStrictAlias.CheckedChanged += sync;
             _segRecordingThreads.SelectedChanged += sync;
+            _tgGpuTiming.CheckedChanged += sync;
 
             _subUp.Controls.Add(card);
         }
@@ -2814,6 +2822,7 @@ namespace AmerLauncher
                 _tgTrainer.Checked = _cfg.Trainer;
                 _tgStrictAlias.Checked = _cfg.StrictTiledAlias;
                 _segRecordingThreads.SelectedValue = _cfg.RecordingThreads;
+                _tgGpuTiming.Checked = _cfg.GpuTiming;
 
                 _segPrompts.SelectedValue = _cfg.Prompts;
                 _tgDualSense.Checked = _cfg.DualSense;
@@ -3281,6 +3290,14 @@ namespace AmerLauncher
             else env.Remove("LARP_SUBRENDER_WORKERS");
         }
 
+        // Sums the time of every GPU pass and logs the heaviest with each frame
+        // line. Replaces the sparse samples of LARP_LOREN_PROFILE meanwhile.
+        internal static void ApplyGpuTiming(Dictionary<string, string> env, bool on)
+        {
+            if (on) env["LARP_CARD_TIMES"] = "1";
+            else env.Remove("LARP_CARD_TIMES");
+        }
+
         private static void ApplyStorageDefaults(Dictionary<string, string> env, int processors)
         {
             env["LARP_DSTORAGE_WORKERS"] = Math.Max(2, Math.Min(4, processors / 3)).ToString(CultureInfo.InvariantCulture);
@@ -3703,6 +3720,7 @@ namespace AmerLauncher
                     if (effMode == "Standard" && effVram == "Off" && _cfg.Console == "series-s" && SeriesSUsesDlssFg())
                         ApplySeriesS2xScheduling(env, _logicalCores, cpu);
                     if (effMode == "Standard") ApplyRecordingThreads(env, _cfg.RecordingThreads);
+                    if (effMode == "Standard") ApplyGpuTiming(env, _cfg.GpuTiming);
                 }
             }
             args.Add("run");
