@@ -5,6 +5,7 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
+//! * [`submission`]: what the title's submissions do first.
 
 pub mod config;
 pub mod i18n;
@@ -12,6 +13,7 @@ pub mod logging;
 pub mod pad;
 pub mod policy;
 pub mod runinfo;
+pub mod submission;
 pub mod switch;
 
 pub use config::Config;

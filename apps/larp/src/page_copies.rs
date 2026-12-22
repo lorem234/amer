@@ -192,12 +192,12 @@ fn helpers() -> bool {
             }
         }
     });
-    heapfeed::before_lists_set()
+    larp_core::submission::has_first()
 }
 
 /// Has every title submission wait for the copies left to the helpers.
 pub(crate) fn install() {
-    heapfeed::before_lists(before_lists);
+    larp_core::submission::first(before_lists);
 }
 
 /// What the play log says of finished pages, per frame of `frames`.
